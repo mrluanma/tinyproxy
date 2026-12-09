@@ -1254,6 +1254,163 @@ ERROR_EXIT:
         return -1;
 }
 
+#ifdef HAVE_SPLICE
+#define SPLICE_CHUNK (64 * 1024)
+#define SPLICE_FORWARD_ERROR (-1)
+#define SPLICE_FORWARD_EOF (-2)
+#define SPLICE_FORWARD_UNSUPPORTED (-3)
+
+static void log_splice_error (const char *operation, int fd)
+{
+        int saved_errno = errno;
+        int level;
+
+        if (saved_errno == ECONNRESET || saved_errno == EPIPE
+            || saved_errno == ETIMEDOUT)
+                level = LOG_INFO;
+        else
+                level = LOG_ERR;
+
+        log_message (level, "splice_forward: %s failed on fd %d: %s",
+                     operation, fd, strerror (saved_errno));
+}
+
+static ssize_t splice_forward (int src, int dst, int pfd[2], size_t len)
+{
+        ssize_t n, m, remaining, total;
+        int ret;
+        pollfd_struct wfds[1] = {0};
+
+        do {
+                n = splice (src, NULL, pfd[1], NULL, len,
+                            SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+        } while (n < 0 && errno == EINTR);
+
+        if (n == 0)
+                return SPLICE_FORWARD_EOF;
+        if (n < 0) {
+                if (errno == EAGAIN)
+                        return 0;
+                if (errno == ENOSYS || errno == EINVAL || errno == EPERM
+                    || errno == EOPNOTSUPP)
+                        return SPLICE_FORWARD_UNSUPPORTED;
+                log_splice_error ("read", src);
+                return SPLICE_FORWARD_ERROR;
+        }
+
+        total = remaining = n;
+        while (remaining > 0) {
+                m = splice (pfd[0], NULL, dst, NULL, (size_t) remaining,
+                            SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+                if (m > 0) {
+                        remaining -= m;
+                        continue;
+                }
+                if (m == 0)
+                        return SPLICE_FORWARD_ERROR;
+                if (errno == EINTR)
+                        continue;
+                if (errno == EAGAIN) {
+                        wfds[0].fd = dst;
+                        wfds[0].events = MYPOLL_WRITE;
+                        wfds[0].revents = 0;
+                        ret = mypoll (wfds, 1, -1);
+                        if (ret < 0) {
+                                log_message (LOG_ERR,
+                                             "splice_forward: " SELECT_OR_POLL "() error \"%s\" "
+                                             "on fd %d", strerror (errno), dst);
+                                return SPLICE_FORWARD_ERROR;
+                        }
+                        continue;
+                }
+                log_splice_error ("write", dst);
+                return SPLICE_FORWARD_ERROR;
+        }
+
+        return total;
+}
+
+static int relay_connection_splice (struct conn_s *connptr)
+{
+        int pfd[2];
+        int ret, i, done;
+        int srcfd[2], dstfd[2];
+        ssize_t bytes;
+        size_t chunk;
+
+        if (pipe (pfd) < 0)
+                return 0;
+
+#ifdef F_SETPIPE_SZ
+        fcntl (pfd[0], F_SETPIPE_SZ, SPLICE_CHUNK);
+#endif
+
+        srcfd[0] = connptr->server_fd;
+        dstfd[0] = connptr->client_fd;
+        srcfd[1] = connptr->client_fd;
+        dstfd[1] = connptr->server_fd;
+        done = 0;
+
+        while (!done) {
+                pollfd_struct fds[2] = {0};
+
+                fds[0].fd = connptr->server_fd;
+                fds[1].fd = connptr->client_fd;
+                fds[0].events |= MYPOLL_READ;
+                fds[1].events |= MYPOLL_READ;
+
+                ret = mypoll (fds, 2, config->idletimeout);
+
+                if (ret == 0) {
+                        log_message (LOG_INFO,
+                                     "Idle Timeout (after " SELECT_OR_POLL ")");
+                        break;
+                } else if (ret < 0) {
+                        log_message (LOG_ERR,
+                                     "relay_connection: " SELECT_OR_POLL "() error \"%s\". "
+                                     "Closing connection (client_fd:%d, server_fd:%d)",
+                                     strerror (errno), connptr->client_fd,
+                                     connptr->server_fd);
+                        break;
+                }
+
+                for (i = 0; i != 2; ++i) {
+                        if (!fds[i].revents)
+                                continue;
+
+                        chunk = SPLICE_CHUNK;
+                        if (srcfd[i] == connptr->server_fd
+                            && connptr->content_length.server > 0)
+                                chunk = min ((size_t) connptr->content_length.server,
+                                             (size_t) SPLICE_CHUNK);
+
+                        bytes = splice_forward (srcfd[i], dstfd[i], pfd, chunk);
+                        if (bytes == SPLICE_FORWARD_UNSUPPORTED) {
+                                close (pfd[0]);
+                                close (pfd[1]);
+                                return 0;
+                        }
+                        if (bytes == SPLICE_FORWARD_ERROR || bytes == SPLICE_FORWARD_EOF) {
+                                done = 1;
+                                break;
+                        }
+                        if (bytes > 0 && srcfd[i] == connptr->server_fd) {
+                                connptr->content_length.server -= bytes;
+                                if (connptr->content_length.server == 0) {
+                                        done = 1;
+                                        break;
+                                }
+                        }
+                }
+        }
+
+        shutdown (connptr->client_fd, SHUT_WR);
+        close (pfd[0]);
+        close (pfd[1]);
+        return 1;
+}
+#endif
+
 /*
  * Begin relaying the bytes between the two connections.
  * We continue to use the buffering code
@@ -1262,7 +1419,7 @@ ERROR_EXIT:
  * tinyproxy oh so long ago...)
  *	- rjkaes
  */
-static void relay_connection (struct conn_s *connptr)
+static void relay_connection_buffered (struct conn_s *connptr)
 {
         int ret;
         ssize_t bytes_received;
@@ -1335,6 +1492,15 @@ static void relay_connection (struct conn_s *connptr)
         }
 
         return;
+}
+
+static void relay_connection (struct conn_s *connptr)
+{
+#ifdef HAVE_SPLICE
+        if (relay_connection_splice (connptr))
+                return;
+#endif
+        relay_connection_buffered (connptr);
 }
 
 #ifdef UPSTREAM_SUPPORT
