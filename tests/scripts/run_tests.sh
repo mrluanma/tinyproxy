@@ -94,6 +94,7 @@ ViaProxyName "tinyproxy"
 #DisableViaHeader Yes
 ConnectPort 443
 ConnectPort 563
+ConnectPort 32124
 #FilterURLs On
 Filter "$TINYPROXY_FILTER_FILE"
 XTinyproxy Yes
@@ -246,6 +247,16 @@ test "$?" = "0" || FAILED=$((FAILED + 1))
 printf "requesting connect method to denied port..."
 run_failure_webclient_request 403 --method=CONNECT "$TINYPROXY_IP:$TINYPROXY_PORT" "localhost:12345"
 test "$?" = "0" || FAILED=$((FAILED + 1))
+
+printf "testing CONNECT half-close..."
+"$SCRIPTS_DIR/halfclose-test.pl" "$TINYPROXY_IP:$TINYPROXY_PORT" "$WEBSERVER_IP:32124" >"$WEBCLIENT_LOG" 2>&1
+if test "$?" = "0" ; then
+	echo " ok"
+else
+	echo "ERROR"
+	cat "$WEBCLIENT_LOG"
+	FAILED=$((FAILED + 1))
+fi
 
 printf "testing unavailable backend..."
 run_failure_webclient_request 502 "$TINYPROXY_IP:$TINYPROXY_PORT" "http://bogus.invalid"

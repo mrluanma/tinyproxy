@@ -75,7 +75,7 @@ ssize_t read_buffer (int fd, struct buffer_s *b)
         if (n > 0) {
                 b->size += n;
         } else if (n == 0) {
-                n = -1; /* EOF */
+                n = BUFFER_EOF; /* EOF */
         } else if (errno == EINTR || errno == EAGAIN) {
                 n = 0; /* retry later */
         } else if (errno == ECONNRESET || errno == EPIPE || errno == ETIMEDOUT) {

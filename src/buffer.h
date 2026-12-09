@@ -21,6 +21,8 @@
 #ifndef _TINYPROXY_BUFFER_H_
 #define _TINYPROXY_BUFFER_H_
 
+#define BUFFER_EOF (-2)
+
 /* Forward declaration */
 struct buffer_s;
 

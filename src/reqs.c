@@ -1334,7 +1334,7 @@ static int relay_connection_splice (struct conn_s *connptr)
 {
         int pfd[2];
         int ret, i, done;
-        int srcfd[2], dstfd[2];
+        int srcfd[2], dstfd[2], dead[2];
         ssize_t bytes;
         size_t chunk;
 
@@ -1350,14 +1350,17 @@ static int relay_connection_splice (struct conn_s *connptr)
         srcfd[1] = connptr->client_fd;
         dstfd[1] = connptr->server_fd;
         done = 0;
+        dead[0] = dead[1] = 0;
 
-        while (!done) {
+        while (!done && !(dead[0] && dead[1])) {
                 pollfd_struct fds[2] = {0};
 
                 fds[0].fd = connptr->server_fd;
                 fds[1].fd = connptr->client_fd;
-                fds[0].events |= MYPOLL_READ;
-                fds[1].events |= MYPOLL_READ;
+                if (!dead[0])
+                        fds[0].events |= MYPOLL_READ;
+                if (!dead[1])
+                        fds[1].events |= MYPOLL_READ;
 
                 ret = mypoll (fds, 2, config->idletimeout);
 
@@ -1375,7 +1378,7 @@ static int relay_connection_splice (struct conn_s *connptr)
                 }
 
                 for (i = 0; i != 2; ++i) {
-                        if (!fds[i].revents)
+                        if (dead[i] || !fds[i].revents)
                                 continue;
 
                         chunk = SPLICE_CHUNK;
@@ -1390,7 +1393,12 @@ static int relay_connection_splice (struct conn_s *connptr)
                                 close (pfd[1]);
                                 return 0;
                         }
-                        if (bytes == SPLICE_FORWARD_ERROR || bytes == SPLICE_FORWARD_EOF) {
+                        if (bytes == SPLICE_FORWARD_EOF) {
+                                dead[i] = 1;
+                                shutdown (dstfd[i], SHUT_WR);
+                                continue;
+                        }
+                        if (bytes == SPLICE_FORWARD_ERROR) {
                                 done = 1;
                                 break;
                         }
@@ -1404,7 +1412,6 @@ static int relay_connection_splice (struct conn_s *connptr)
                 }
         }
 
-        shutdown (connptr->client_fd, SHUT_WR);
         close (pfd[0]);
         close (pfd[1]);
         return 1;
@@ -1423,8 +1430,18 @@ static void relay_connection_buffered (struct conn_s *connptr)
 {
         int ret;
         ssize_t bytes_received;
+        int server_read_open, client_read_open;
+        int server_eof, client_eof;
+        int server_finished, client_finished;
 
-        for (;;) {
+        server_read_open = client_read_open = 1;
+        server_eof = client_eof = 0;
+        server_finished = client_finished = 0;
+
+        while ((server_read_open || buffer_size (connptr->sbuffer) > 0
+                || (server_eof && !server_finished))
+               || (client_read_open || buffer_size (connptr->cbuffer) > 0
+                   || (client_eof && !client_finished))) {
                 pollfd_struct fds[2] = {0};
                 fds[0].fd = connptr->client_fd;
                 fds[1].fd = connptr->server_fd;
@@ -1433,9 +1450,9 @@ static void relay_connection_buffered (struct conn_s *connptr)
                         fds[0].events |= MYPOLL_WRITE;
                 if (buffer_size (connptr->cbuffer) > 0)
                         fds[1].events |= MYPOLL_WRITE;
-                if (buffer_space (connptr->sbuffer) > 0)
+                if (server_read_open && buffer_space (connptr->sbuffer) > 0)
                         fds[1].events |= MYPOLL_READ;
-                if (buffer_space (connptr->cbuffer) > 0)
+                if (client_read_open && buffer_space (connptr->cbuffer) > 0)
                         fds[0].events |= MYPOLL_READ;
 
                 ret = mypoll(fds, 2, config->idletimeout);
@@ -1453,19 +1470,29 @@ static void relay_connection_buffered (struct conn_s *connptr)
                         return;
                 }
 
-                if (fds[1].revents & MYPOLL_READ) {
+                if (server_read_open && (fds[1].revents & MYPOLL_READ)) {
                         bytes_received =
                             read_buffer (connptr->server_fd, connptr->sbuffer);
-                        if (bytes_received < 0)
+                        if (bytes_received == BUFFER_EOF) {
+                                server_read_open = 0;
+                                server_eof = 1;
+                        } else if (bytes_received < 0) {
                                 break;
-
-                        connptr->content_length.server -= bytes_received;
-                        if (connptr->content_length.server == 0)
-                                break;
+                        } else {
+                                connptr->content_length.server -= bytes_received;
+                                if (connptr->content_length.server == 0)
+                                        break;
+                        }
                 }
-                if ((fds[0].revents & MYPOLL_READ)
-                    && read_buffer (connptr->client_fd, connptr->cbuffer) < 0) {
-                        break;
+                if (client_read_open && (fds[0].revents & MYPOLL_READ)) {
+                        bytes_received =
+                            read_buffer (connptr->client_fd, connptr->cbuffer);
+                        if (bytes_received == BUFFER_EOF) {
+                                client_read_open = 0;
+                                client_eof = 1;
+                        } else if (bytes_received < 0) {
+                                break;
+                        }
                 }
                 if ((fds[1].revents & MYPOLL_WRITE)
                     && write_buffer (connptr->server_fd, connptr->cbuffer) < 0) {
@@ -1475,13 +1502,23 @@ static void relay_connection_buffered (struct conn_s *connptr)
                     && write_buffer (connptr->client_fd, connptr->sbuffer) < 0) {
                         break;
                 }
+
+                if (server_eof && !server_finished
+                    && buffer_size (connptr->sbuffer) == 0) {
+                        shutdown (connptr->client_fd, SHUT_WR);
+                        server_finished = 1;
+                }
+                if (client_eof && !client_finished
+                    && buffer_size (connptr->cbuffer) == 0) {
+                        shutdown (connptr->server_fd, SHUT_WR);
+                        client_finished = 1;
+                }
         }
 
         while (buffer_size (connptr->sbuffer) > 0) {
                 if (write_buffer (connptr->client_fd, connptr->sbuffer) < 0)
                         break;
         }
-        shutdown (connptr->client_fd, SHUT_WR);
 
         /*
          * Try to send any remaining data to the server if we can.
