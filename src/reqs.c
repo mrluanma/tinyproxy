@@ -1470,6 +1470,17 @@ static void relay_connection_buffered (struct conn_s *connptr)
                         return;
                 }
 
+                /* An fd that reports only error conditions (e.g. POLLHUP after
+                   the peer went away while we poll it for POLLOUT) gives us
+                   nothing to consume, so poll() would return instantly on every
+                   iteration and spin at 100% CPU.  The connection is dead; give
+                   up relaying it. */
+                if ((fds[0].revents
+                     && !(fds[0].revents & (MYPOLL_READ | MYPOLL_WRITE)))
+                    || (fds[1].revents
+                        && !(fds[1].revents & (MYPOLL_READ | MYPOLL_WRITE))))
+                        break;
+
                 if (server_read_open && (fds[1].revents & MYPOLL_READ)) {
                         bytes_received =
                             read_buffer (connptr->server_fd, connptr->sbuffer);
