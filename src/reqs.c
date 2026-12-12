@@ -1255,7 +1255,8 @@ ERROR_EXIT:
 }
 
 #ifdef HAVE_SPLICE
-#define SPLICE_CHUNK (64 * 1024)
+#define SPLICE_CHUNK (128 * 1024)
+#define SPLICE_PIPE_SZ (256 * 1024)
 #define SPLICE_FORWARD_ERROR (-1)
 #define SPLICE_FORWARD_EOF (-2)
 #define SPLICE_FORWARD_UNSUPPORTED (-3)
@@ -1328,6 +1329,8 @@ static int relay_connection_splice (struct conn_s *connptr)
         ssize_t bytes;
         size_t room;
         int sflags, cflags;
+        time_t stuck_since[2], last_log[2];
+        time_t now;
 
         if (pipe (pfd[0]) < 0)
                 return 0;
@@ -1338,8 +1341,8 @@ static int relay_connection_splice (struct conn_s *connptr)
         }
 
 #ifdef F_SETPIPE_SZ
-        fcntl (pfd[0][0], F_SETPIPE_SZ, SPLICE_CHUNK);
-        fcntl (pfd[1][0], F_SETPIPE_SZ, SPLICE_CHUNK);
+        fcntl (pfd[0][0], F_SETPIPE_SZ, SPLICE_PIPE_SZ);
+        fcntl (pfd[1][0], F_SETPIPE_SZ, SPLICE_PIPE_SZ);
 #endif
 
         /* SPLICE_F_NONBLOCK only keeps splice() from waiting on the pipes;
@@ -1369,6 +1372,8 @@ static int relay_connection_splice (struct conn_s *connptr)
         flushed[0] = flushed[1] = 0;
         full[0] = full[1] = 0;
         pending[0] = pending[1] = 0;
+        stuck_since[0] = stuck_since[1] = 0;
+        last_log[0] = last_log[1] = 0;
 
         while (!done
                && !(dead[0] && pending[0] == 0
@@ -1458,6 +1463,14 @@ static int relay_connection_splice (struct conn_s *connptr)
                                            pipe ring ran out of buffer slots.
                                            Wait for a full drain, which frees
                                            every slot, before reading again. */
+                                        if (!full[i])
+                                                log_message (LOG_INFO,
+                                                             "splice: pipe %d slot-full "
+                                                             "(pending %zu, client_fd %d, "
+                                                             "server_fd %d)",
+                                                             i, pending[i],
+                                                             connptr->client_fd,
+                                                             connptr->server_fd);
                                         full[i] = 1;
                                 }
                         }
@@ -1475,6 +1488,29 @@ static int relay_connection_splice (struct conn_s *connptr)
                                         if (pending[i] == 0)
                                                 full[i] = 0;
                                 }
+                        }
+
+                        now = time (NULL);
+                        if (pending[i] > 0) {
+                                if (!stuck_since[i])
+                                        stuck_since[i] = now;
+                                else if (now - stuck_since[i] > 3
+                                         && now - last_log[i] > 4) {
+                                        log_message (LOG_INFO,
+                                                     "splice: dir %d stuck "
+                                                     "(pending %zu, full %d, "
+                                                     "dead %d, client_fd %d, "
+                                                     "server_fd %d, "
+                                                     "revents0 %x revents1 %x)",
+                                                     i, pending[i], full[i],
+                                                     dead[i], connptr->client_fd,
+                                                     connptr->server_fd,
+                                                     fds[0].revents,
+                                                     fds[1].revents);
+                                        last_log[i] = now;
+                                }
+                        } else {
+                                stuck_since[i] = 0;
                         }
 
                         if (dead[i] && pending[i] == 0 && !flushed[i]) {
