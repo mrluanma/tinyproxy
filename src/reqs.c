@@ -1275,14 +1275,12 @@ static void log_splice_error (const char *operation, int fd)
                      operation, fd, strerror (saved_errno));
 }
 
-static ssize_t splice_forward (int src, int dst, int pfd[2], size_t len)
+static ssize_t splice_fill (int src, int pipe_wr, size_t len)
 {
-        ssize_t n, m, remaining, total;
-        int ret;
-        pollfd_struct wfds[1] = {0};
+        ssize_t n;
 
         do {
-                n = splice (src, NULL, pfd[1], NULL, len,
+                n = splice (src, NULL, pipe_wr, NULL, len,
                             SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
         } while (n < 0 && errno == EINTR);
 
@@ -1298,52 +1296,69 @@ static ssize_t splice_forward (int src, int dst, int pfd[2], size_t len)
                 return SPLICE_FORWARD_ERROR;
         }
 
-        total = remaining = n;
-        while (remaining > 0) {
-                m = splice (pfd[0], NULL, dst, NULL, (size_t) remaining,
+        return n;
+}
+
+static ssize_t splice_drain (int pipe_rd, int dst, size_t len)
+{
+        ssize_t n;
+
+        do {
+                n = splice (pipe_rd, NULL, dst, NULL, len,
                             SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-                if (m > 0) {
-                        remaining -= m;
-                        continue;
-                }
-                if (m == 0)
-                        return SPLICE_FORWARD_ERROR;
-                if (errno == EINTR)
-                        continue;
-                if (errno == EAGAIN) {
-                        wfds[0].fd = dst;
-                        wfds[0].events = MYPOLL_WRITE;
-                        wfds[0].revents = 0;
-                        ret = mypoll (wfds, 1, -1);
-                        if (ret < 0) {
-                                log_message (LOG_ERR,
-                                             "splice_forward: " SELECT_OR_POLL "() error \"%s\" "
-                                             "on fd %d", strerror (errno), dst);
-                                return SPLICE_FORWARD_ERROR;
-                        }
-                        continue;
-                }
-                log_splice_error ("write", dst);
+        } while (n < 0 && errno == EINTR);
+
+        if (n <= 0) {
+                if (n < 0 && errno == EAGAIN)
+                        return 0;
+                if (n < 0)
+                        log_splice_error ("write", dst);
                 return SPLICE_FORWARD_ERROR;
         }
 
-        return total;
+        return n;
 }
 
 static int relay_connection_splice (struct conn_s *connptr)
 {
-        int pfd[2];
-        int ret, i, done;
-        int srcfd[2], dstfd[2], dead[2];
+        int pfd[2][2];
+        int ret = 0, i, done;
+        int srcfd[2], dstfd[2], dead[2], flushed[2];
+        size_t pending[2];
         ssize_t bytes;
-        size_t chunk;
+        size_t room;
+        int sflags, cflags;
 
-        if (pipe (pfd) < 0)
+        if (pipe (pfd[0]) < 0)
                 return 0;
+        if (pipe (pfd[1]) < 0) {
+                close (pfd[0][0]);
+                close (pfd[0][1]);
+                return 0;
+        }
 
 #ifdef F_SETPIPE_SZ
-        fcntl (pfd[0], F_SETPIPE_SZ, SPLICE_CHUNK);
+        fcntl (pfd[0][0], F_SETPIPE_SZ, SPLICE_CHUNK);
+        fcntl (pfd[1][0], F_SETPIPE_SZ, SPLICE_CHUNK);
 #endif
+
+        /* SPLICE_F_NONBLOCK only keeps splice() from waiting on the pipes;
+           with the sockets in blocking mode a congested destination would
+           still park the thread inside the kernel until its send buffer
+           drains, stalling both directions and bypassing the idle timeout.
+           Run the relay with both sockets non-blocking so that poll()
+           alone decides when to wait. */
+        sflags = fcntl (connptr->server_fd, F_GETFL, 0);
+        cflags = fcntl (connptr->client_fd, F_GETFL, 0);
+        if (sflags < 0 || cflags < 0
+            || fcntl (connptr->server_fd, F_SETFL, sflags | O_NONBLOCK) < 0
+            || fcntl (connptr->client_fd, F_SETFL, cflags | O_NONBLOCK) < 0) {
+                close (pfd[0][0]);
+                close (pfd[0][1]);
+                close (pfd[1][0]);
+                close (pfd[1][1]);
+                return 0;
+        }
 
         srcfd[0] = connptr->server_fd;
         dstfd[0] = connptr->client_fd;
@@ -1351,16 +1366,29 @@ static int relay_connection_splice (struct conn_s *connptr)
         dstfd[1] = connptr->server_fd;
         done = 0;
         dead[0] = dead[1] = 0;
+        flushed[0] = flushed[1] = 0;
+        pending[0] = pending[1] = 0;
 
-        while (!done && !(dead[0] && dead[1])) {
+        while (!done
+               && !(dead[0] && pending[0] == 0
+                    && dead[1] && pending[1] == 0)) {
                 pollfd_struct fds[2] = {0};
 
+                /* fds[0] is the server socket, fds[1] the client socket.
+                   Direction 0 is server->client (pipe 0), direction 1 is
+                   client->server (pipe 1).  A direction asks for POLLIN on
+                   its source while its pipe has room, and for POLLOUT on
+                   its destination while the pipe holds undelivered data. */
                 fds[0].fd = connptr->server_fd;
                 fds[1].fd = connptr->client_fd;
-                if (!dead[0])
+                if (!dead[0] && pending[0] < SPLICE_CHUNK)
                         fds[0].events |= MYPOLL_READ;
-                if (!dead[1])
+                if (pending[0] > 0)
+                        fds[1].events |= MYPOLL_WRITE;
+                if (!dead[1] && pending[1] < SPLICE_CHUNK)
                         fds[1].events |= MYPOLL_READ;
+                if (pending[1] > 0)
+                        fds[0].events |= MYPOLL_WRITE;
 
                 ret = mypoll (fds, 2, config->idletimeout);
 
@@ -1377,44 +1405,77 @@ static int relay_connection_splice (struct conn_s *connptr)
                         break;
                 }
 
+                /* An fd that reports only error conditions (e.g. POLLHUP
+                   after the peer went away) gives us nothing to consume, so
+                   poll() would return instantly on every iteration and spin
+                   at 100% CPU.  The connection is dead; stop relaying it. */
+                if ((fds[0].revents
+                     && !(fds[0].revents & (MYPOLL_READ | MYPOLL_WRITE)))
+                    || (fds[1].revents
+                        && !(fds[1].revents & (MYPOLL_READ | MYPOLL_WRITE))))
+                        break;
+
                 for (i = 0; i != 2; ++i) {
-                        if (dead[i] || !fds[i].revents)
-                                continue;
+                        if (!dead[i] && pending[i] < SPLICE_CHUNK
+                            && (fds[i].revents & MYPOLL_READ)) {
+                                room = SPLICE_CHUNK - pending[i];
+                                if (i == 0 && connptr->content_length.server > 0)
+                                        room = min ((size_t) connptr->content_length.server,
+                                                    room);
 
-                        chunk = SPLICE_CHUNK;
-                        if (srcfd[i] == connptr->server_fd
-                            && connptr->content_length.server > 0)
-                                chunk = min ((size_t) connptr->content_length.server,
-                                             (size_t) SPLICE_CHUNK);
-
-                        bytes = splice_forward (srcfd[i], dstfd[i], pfd, chunk);
-                        if (bytes == SPLICE_FORWARD_UNSUPPORTED) {
-                                close (pfd[0]);
-                                close (pfd[1]);
-                                return 0;
-                        }
-                        if (bytes == SPLICE_FORWARD_EOF) {
-                                dead[i] = 1;
-                                shutdown (dstfd[i], SHUT_WR);
-                                continue;
-                        }
-                        if (bytes == SPLICE_FORWARD_ERROR) {
-                                done = 1;
-                                break;
-                        }
-                        if (bytes > 0 && srcfd[i] == connptr->server_fd) {
-                                connptr->content_length.server -= bytes;
-                                if (connptr->content_length.server == 0) {
+                                bytes = splice_fill (srcfd[i], pfd[i][1], room);
+                                if (bytes == SPLICE_FORWARD_UNSUPPORTED) {
+                                        if (pending[0] == 0 && pending[1] == 0) {
+                                                ret = -2;
+                                                done = 1;
+                                        } else {
+                                                done = 1;
+                                        }
+                                        break;
+                                }
+                                if (bytes == SPLICE_FORWARD_ERROR) {
                                         done = 1;
                                         break;
                                 }
+                                if (bytes == SPLICE_FORWARD_EOF) {
+                                        dead[i] = 1;
+                                } else if (bytes > 0) {
+                                        pending[i] += (size_t) bytes;
+                                        if (i == 0
+                                            && connptr->content_length.server > 0) {
+                                                connptr->content_length.server -= bytes;
+                                                if (connptr->content_length.server == 0)
+                                                        dead[0] = dead[1] = 1;
+                                        }
+                                }
+                        }
+
+                        if (pending[i] > 0
+                            && (fds[i ^ 1].revents & MYPOLL_WRITE)) {
+                                bytes = splice_drain (pfd[i][0], dstfd[i],
+                                                      pending[i]);
+                                if (bytes == SPLICE_FORWARD_ERROR) {
+                                        done = 1;
+                                        break;
+                                }
+                                if (bytes > 0)
+                                        pending[i] -= (size_t) bytes;
+                        }
+
+                        if (dead[i] && pending[i] == 0 && !flushed[i]) {
+                                shutdown (dstfd[i], SHUT_WR);
+                                flushed[i] = 1;
                         }
                 }
         }
 
-        close (pfd[0]);
-        close (pfd[1]);
-        return 1;
+        fcntl (connptr->server_fd, F_SETFL, sflags);
+        fcntl (connptr->client_fd, F_SETFL, cflags);
+        close (pfd[0][0]);
+        close (pfd[0][1]);
+        close (pfd[1][0]);
+        close (pfd[1][1]);
+        return ret == -2 ? 0 : 1;
 }
 #endif
 
