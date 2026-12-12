@@ -1323,7 +1323,7 @@ static int relay_connection_splice (struct conn_s *connptr)
 {
         int pfd[2][2];
         int ret = 0, i, done;
-        int srcfd[2], dstfd[2], dead[2], flushed[2];
+        int srcfd[2], dstfd[2], dead[2], flushed[2], full[2];
         size_t pending[2];
         ssize_t bytes;
         size_t room;
@@ -1367,6 +1367,7 @@ static int relay_connection_splice (struct conn_s *connptr)
         done = 0;
         dead[0] = dead[1] = 0;
         flushed[0] = flushed[1] = 0;
+        full[0] = full[1] = 0;
         pending[0] = pending[1] = 0;
 
         while (!done
@@ -1378,14 +1379,19 @@ static int relay_connection_splice (struct conn_s *connptr)
                    Direction 0 is server->client (pipe 0), direction 1 is
                    client->server (pipe 1).  A direction asks for POLLIN on
                    its source while its pipe has room, and for POLLOUT on
-                   its destination while the pipe holds undelivered data. */
+                   its destination while the pipe holds undelivered data.
+                   Pipe capacity is bounded by a fixed number of buffer
+                   slots, not bytes: small fills can exhaust the slots at
+                   far less than SPLICE_CHUNK bytes pending.  full[i] latches
+                   that case so we stop polling the source until the pipe
+                   drains completely instead of spinning on EAGAIN. */
                 fds[0].fd = connptr->server_fd;
                 fds[1].fd = connptr->client_fd;
-                if (!dead[0] && pending[0] < SPLICE_CHUNK)
+                if (!dead[0] && !full[0] && pending[0] < SPLICE_CHUNK)
                         fds[0].events |= MYPOLL_READ;
                 if (pending[0] > 0)
                         fds[1].events |= MYPOLL_WRITE;
-                if (!dead[1] && pending[1] < SPLICE_CHUNK)
+                if (!dead[1] && !full[1] && pending[1] < SPLICE_CHUNK)
                         fds[1].events |= MYPOLL_READ;
                 if (pending[1] > 0)
                         fds[0].events |= MYPOLL_WRITE;
@@ -1416,7 +1422,7 @@ static int relay_connection_splice (struct conn_s *connptr)
                         break;
 
                 for (i = 0; i != 2; ++i) {
-                        if (!dead[i] && pending[i] < SPLICE_CHUNK
+                        if (!dead[i] && !full[i] && pending[i] < SPLICE_CHUNK
                             && (fds[i].revents & MYPOLL_READ)) {
                                 room = SPLICE_CHUNK - pending[i];
                                 if (i == 0 && connptr->content_length.server > 0)
@@ -1447,6 +1453,12 @@ static int relay_connection_splice (struct conn_s *connptr)
                                                 if (connptr->content_length.server == 0)
                                                         dead[0] = dead[1] = 1;
                                         }
+                                } else if (pending[i] > 0) {
+                                        /* EAGAIN while data is pending: the
+                                           pipe ring ran out of buffer slots.
+                                           Wait for a full drain, which frees
+                                           every slot, before reading again. */
+                                        full[i] = 1;
                                 }
                         }
 
@@ -1458,8 +1470,11 @@ static int relay_connection_splice (struct conn_s *connptr)
                                         done = 1;
                                         break;
                                 }
-                                if (bytes > 0)
+                                if (bytes > 0) {
                                         pending[i] -= (size_t) bytes;
+                                        if (pending[i] == 0)
+                                                full[i] = 0;
+                                }
                         }
 
                         if (dead[i] && pending[i] == 0 && !flushed[i]) {
