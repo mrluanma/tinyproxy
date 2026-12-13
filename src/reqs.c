@@ -1331,29 +1331,15 @@ static int relay_connection_splice (struct conn_s *connptr)
                 int pfd[2];
                 size_t pending;
                 int dead, flushed, full;
-                time_t stuck_since, last_log;
         } d[2] = {
-                { .src = connptr->server_fd, .dst = connptr->client_fd },
-                { .src = connptr->client_fd, .dst = connptr->server_fd },
+                { .src = connptr->server_fd, .dst = connptr->client_fd,
+                  .pfd = { -1, -1 } },
+                { .src = connptr->client_fd, .dst = connptr->server_fd,
+                  .pfd = { -1, -1 } },
         };
-        int ret = 0, i, done = 0;
+        int flags[2] = { -1, -1 };
+        int ret, i, done = 0, fallback = 1;
         ssize_t bytes;
-        size_t room;
-        int sflags, cflags;
-        time_t now;
-
-        if (pipe (d[0].pfd) < 0)
-                return 0;
-        if (pipe (d[1].pfd) < 0) {
-                close (d[0].pfd[0]);
-                close (d[0].pfd[1]);
-                return 0;
-        }
-
-#ifdef F_SETPIPE_SZ
-        fcntl (d[0].pfd[0], F_SETPIPE_SZ, SPLICE_PIPE_SZ);
-        fcntl (d[1].pfd[0], F_SETPIPE_SZ, SPLICE_PIPE_SZ);
-#endif
 
         /* SPLICE_F_NONBLOCK only keeps splice() from waiting on the pipes;
            with the sockets in blocking mode a congested destination would
@@ -1361,17 +1347,20 @@ static int relay_connection_splice (struct conn_s *connptr)
            drains, stalling both directions and bypassing the idle timeout.
            Run the relay with both sockets non-blocking so that poll()
            alone decides when to wait. */
-        sflags = fcntl (d[0].src, F_GETFL, 0);
-        cflags = fcntl (d[1].src, F_GETFL, 0);
-        if (sflags < 0 || cflags < 0
-            || fcntl (d[0].src, F_SETFL, sflags | O_NONBLOCK) < 0
-            || fcntl (d[1].src, F_SETFL, cflags | O_NONBLOCK) < 0) {
-                close (d[0].pfd[0]);
-                close (d[0].pfd[1]);
-                close (d[1].pfd[0]);
-                close (d[1].pfd[1]);
-                return 0;
+        for (i = 0; i != 2; ++i) {
+                if (pipe (d[i].pfd) < 0)
+                        goto out;
+#ifdef F_SETPIPE_SZ
+                fcntl (d[i].pfd[0], F_SETPIPE_SZ, SPLICE_PIPE_SZ);
+#endif
         }
+        for (i = 0; i != 2; ++i) {
+                int fl = fcntl (d[i].src, F_GETFL, 0);
+                if (fl < 0 || fcntl (d[i].src, F_SETFL, fl | O_NONBLOCK) < 0)
+                        goto out;
+                flags[i] = fl;
+        }
+        fallback = 0;
 
         while (!done
                && !(d[0].dead && d[0].pending == 0
@@ -1384,9 +1373,9 @@ static int relay_connection_splice (struct conn_s *connptr)
                    bounded by a fixed number of buffer slots, not bytes:
                    small fills can exhaust the slots at far less than
                    SPLICE_CHUNK bytes pending.  full latches that case so
-                   we stop polling the source until the pipe drains
-                   completely instead of spinning on EAGAIN.  fds with no
-                   events are excluded by mypoll() itself. */
+                   we stop polling the source until the destination has
+                   accepted more data instead of spinning on EAGAIN.  fds
+                   with no events are excluded by mypoll() itself. */
                 for (i = 0; i != 2; ++i) {
                         fds[i].fd = d[i].src;
                         if (!d[i].dead && !d[i].full
@@ -1423,21 +1412,22 @@ static int relay_connection_splice (struct conn_s *connptr)
 
                 for (i = 0; i != 2; ++i) {
                         struct dir *c = &d[i];
+
                         if (!c->dead && !c->full && c->pending < SPLICE_CHUNK
                             && (fds[i].revents & MYPOLL_READ)) {
-                                room = SPLICE_CHUNK - c->pending;
+                                size_t room = SPLICE_CHUNK - c->pending;
                                 if (i == 0 && connptr->content_length.server > 0)
                                         room = min ((size_t) connptr->content_length.server,
                                                     room);
 
                                 bytes = splice_fill (c->src, c->pfd[1], room);
-                                if (bytes == SPLICE_FORWARD_UNSUPPORTED) {
-                                        if (d[0].pending == 0 && d[1].pending == 0)
-                                                ret = -2;
-                                        done = 1;
-                                        break;
-                                }
-                                if (bytes == SPLICE_FORWARD_ERROR) {
+                                if (bytes == SPLICE_FORWARD_UNSUPPORTED
+                                    || bytes == SPLICE_FORWARD_ERROR) {
+                                        /* falling back is only safe while
+                                           no data is stranded in a pipe */
+                                        fallback = bytes == SPLICE_FORWARD_UNSUPPORTED
+                                                && d[0].pending == 0
+                                                && d[1].pending == 0;
                                         done = 1;
                                         break;
                                 }
@@ -1453,23 +1443,18 @@ static int relay_connection_splice (struct conn_s *connptr)
                                         }
                                 } else if (c->pending > 0) {
                                         /* EAGAIN while data is pending: the
-                                           pipe ring ran out of buffer slots.
-                                           Wait for a full drain, which frees
-                                           every slot, before reading again. */
-                                        if (!c->full)
-                                                log_message (LOG_INFO,
-                                                             "splice: pipe %d slot-full "
-                                                             "(pending %zu, client_fd %d, "
-                                                             "server_fd %d)",
-                                                             i, c->pending,
-                                                             connptr->client_fd,
-                                                             connptr->server_fd);
+                                           pipe ring ran out of buffer slots. */
                                         c->full = 1;
                                 }
                         }
 
-                        if (c->pending > 0
-                            && (fds[i ^ 1].revents & MYPOLL_WRITE)) {
+                        /* Both sockets are non-blocking, so try to drain
+                           whenever data is pending rather than only after
+                           POLLOUT: freshly filled bytes go out without an
+                           extra poll round, and a lost POLLOUT wakeup can
+                           never strand data.  Any progress may free pipe
+                           slots, so it also re-arms reads on the source. */
+                        if (c->pending > 0) {
                                 bytes = splice_drain (c->pfd[0], c->dst,
                                                       c->pending);
                                 if (bytes == SPLICE_FORWARD_ERROR) {
@@ -1478,32 +1463,8 @@ static int relay_connection_splice (struct conn_s *connptr)
                                 }
                                 if (bytes > 0) {
                                         c->pending -= (size_t) bytes;
-                                        if (c->pending == 0)
-                                                c->full = 0;
+                                        c->full = 0;
                                 }
-                        }
-
-                        now = time (NULL);
-                        if (c->pending > 0) {
-                                if (!c->stuck_since)
-                                        c->stuck_since = now;
-                                else if (now - c->stuck_since > 3
-                                         && now - c->last_log > 4) {
-                                        log_message (LOG_INFO,
-                                                     "splice: dir %d stuck "
-                                                     "(pending %zu, full %d, "
-                                                     "dead %d, client_fd %d, "
-                                                     "server_fd %d, "
-                                                     "revents0 %x revents1 %x)",
-                                                     i, c->pending, c->full,
-                                                     c->dead, connptr->client_fd,
-                                                     connptr->server_fd,
-                                                     fds[0].revents,
-                                                     fds[1].revents);
-                                        c->last_log = now;
-                                }
-                        } else {
-                                c->stuck_since = 0;
                         }
 
                         if (c->dead && c->pending == 0 && !c->flushed) {
@@ -1513,13 +1474,16 @@ static int relay_connection_splice (struct conn_s *connptr)
                 }
         }
 
-        fcntl (d[0].src, F_SETFL, sflags);
-        fcntl (d[1].src, F_SETFL, cflags);
+out:
         for (i = 0; i != 2; ++i) {
-                close (d[i].pfd[0]);
-                close (d[i].pfd[1]);
+                if (flags[i] >= 0)
+                        fcntl (d[i].src, F_SETFL, flags[i]);
+                if (d[i].pfd[0] >= 0) {
+                        close (d[i].pfd[0]);
+                        close (d[i].pfd[1]);
+                }
         }
-        return ret == -2 ? 0 : 1;
+        return !fallback;
 }
 #endif
 
