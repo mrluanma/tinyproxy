@@ -1960,7 +1960,10 @@ get_request_entity(struct conn_s *connptr)
         fds[0].fd = connptr->client_fd;
         fds[0].events |= MYPOLL_READ;
 
-        ret = mypoll(fds, 1, config->idletimeout);
+        /* Give a pipelined client a brief chance to finish sending so the
+           error response is not lost behind unread request data, but do
+           not make malformed-request errors wait for the full idle timeout. */
+        ret = mypoll(fds, 1, min(config->idletimeout, 1));
 
         if (ret == -1) {
                 log_message (LOG_ERR,
