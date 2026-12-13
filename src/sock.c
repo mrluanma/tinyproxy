@@ -150,8 +150,10 @@ static int connect_with_timeout(int sockfd, const struct sockaddr *addr,
         }
 
         err = 0;
-        if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0)
+        if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0) {
+                ret = -1;
                 goto restore;
+        }
         if (err != 0) {
                 errno = err;
                 ret = -1;
