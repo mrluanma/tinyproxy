@@ -80,6 +80,24 @@ ssize_t safe_read (int fd, void *buffer, size_t count)
 }
 
 /*
+ * Read exactly count bytes unless the peer closes or an error occurs.
+ */
+ssize_t read_exact (int fd, void *buffer, size_t count)
+{
+        size_t done = 0;
+        char *ptr = buffer;
+
+        while (done < count) {
+                ssize_t len = safe_read (fd, ptr + done, count - done);
+
+                if (len <= 0)
+                        return len == 0 ? 0 : -1;
+                done += len;
+        }
+        return count;
+}
+
+/*
  * Send a "message" to the file descriptor provided. This handles the
  * differences between the various implementations of vsnprintf. This code
  * was basically stolen from the snprintf() man page of Debian Linux

@@ -1777,7 +1777,7 @@ connect_to_upstream_proxy(struct conn_s *connptr, struct request_s *request)
 		memcpy(&buff[9], request->host, len+1);
 		if (9+len+1 != safe_write(connptr->server_fd, buff, 9+len+1))
 			return -1;
-		if (8 != safe_read(connptr->server_fd, buff, 8))
+		if (8 != read_exact(connptr->server_fd, buff, 8))
 			return -1;
 		if (buff[0]!=0 || buff[1]!=90)
 			return -1;
@@ -1792,7 +1792,7 @@ connect_to_upstream_proxy(struct conn_s *connptr, struct request_s *request)
 		if (ulen) buff[3] = 2;  /* auth method -> username / password */
 		if (2+n_methods != safe_write(connptr->server_fd, buff, 2+n_methods))
 			return -1;
-		if (2 != safe_read(connptr->server_fd, buff, 2))
+		if (2 != read_exact(connptr->server_fd, buff, 2))
 			return -1;
 		if (buff[0] != 5 || (buff[1] != 0 && buff[1] != 2))
 			return -1;
@@ -1816,7 +1816,7 @@ connect_to_upstream_proxy(struct conn_s *connptr, struct request_s *request)
 			if((cur - out) != safe_write(connptr->server_fd, out, cur - out))
 				return -1;
 
-			if(2 != safe_read(connptr->server_fd, in, 2))
+			if(2 != read_exact(connptr->server_fd, in, 2))
 				return -1;
 			if(in[1] != 0 || !(in[0] == 5 || in[0] == 1)) {
 				return -1;
@@ -1836,7 +1836,7 @@ connect_to_upstream_proxy(struct conn_s *connptr, struct request_s *request)
 		memcpy(&buff[5+len], &port, 2); /* dest port */
 		if (7+len != safe_write(connptr->server_fd, buff, 7+len))
 			return -1;
-		if (4 != safe_read(connptr->server_fd, buff, 4))
+		if (4 != read_exact(connptr->server_fd, buff, 4))
 			return -1;
 		if (buff[0]!=5 || buff[1]!=0)
 			return -1;
@@ -1844,13 +1844,13 @@ connect_to_upstream_proxy(struct conn_s *connptr, struct request_s *request)
 			case 1: len=4; break; /* ip v4 */
 			case 4: len=16; break; /* ip v6 */
 			case 3: /* domainname */
-				if (1 != safe_read(connptr->server_fd, buff, 1))
+				if (1 != read_exact(connptr->server_fd, buff, 1))
 					return -1;
 				len = buff[0]; /* max = 255 */
 				break;
 			default: return -1;
 		}
-		if (2+len != safe_read(connptr->server_fd, buff, 2+len))
+		if (2+len != read_exact(connptr->server_fd, buff, 2+len))
 			return -1;
 	} else {
 		return -1;

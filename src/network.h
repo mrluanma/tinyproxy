@@ -23,6 +23,7 @@
 
 extern ssize_t safe_write (int fd, const void *buf, size_t count);
 extern ssize_t safe_read (int fd, void *buf, size_t count);
+extern ssize_t read_exact (int fd, void *buf, size_t count);
 
 extern int write_message (int fd, const char *fmt, ...);
 extern ssize_t readline (int fd, char **whole_buffer);
