@@ -41,15 +41,82 @@ static int build_url (char **url, const char *host, int port, const char *path)
 
         assert (url != NULL);
         assert (host != NULL);
-        assert (port > 0 && port < 32768);
+        assert (port > 0 && port <= 65535);
         assert (path != NULL);
 
-        len = strlen (host) + strlen (path) + 14;
+        len = strlen (host) + strlen (path) + 16;
         *url = (char *) saferealloc (*url, len);
         if (*url == NULL)
                 return -1;
 
+        if (strchr (host, ':') != NULL)
+                return snprintf (*url, len, "http://[%s]:%d%s", host, port, path);
         return snprintf (*url, len, "http://%s:%d%s", host, port, path);
+}
+
+static int parse_port (const char *str, int *port)
+{
+        const char *p;
+        unsigned long value;
+        char *end;
+
+        if (!*str)
+                return -1;
+        for (p = str; *p; p++) {
+                if (!isdigit ((unsigned char) *p))
+                        return -1;
+        }
+        errno = 0;
+        value = strtoul (str, &end, 10);
+        if (errno || *end || value == 0 || value > 65535)
+                return -1;
+        *port = (int) value;
+        return 0;
+}
+
+/*
+ * Split a Host header into host and port.  IPv6 literals are accepted in
+ * their required bracketed form, with the brackets removed from the
+ * resulting host string.
+ */
+static int parse_host_header (const char *data, char *host, int *port)
+{
+        const char *portstr = NULL;
+        size_t hostlen;
+
+        *port = HTTP_PORT;
+        if (data[0] == '[') {
+                const char *close = strchr (data, ']');
+
+                if (!close)
+                        return -1;
+                hostlen = close - data - 1;
+                if (close[1] == '\0')
+                        ;
+                else if (close[1] == ':')
+                        portstr = close + 2;
+                else
+                        return -1;
+        } else {
+                const char *colon = strchr (data, ':');
+
+                if (colon) {
+                        if (strchr (colon + 1, ':') != NULL)
+                                return -1;
+                        hostlen = colon - data;
+                        portstr = colon + 1;
+                } else {
+                        hostlen = strlen (data);
+                }
+        }
+
+        if (!hostlen)
+                return -1;
+        memcpy (host, data + (data[0] == '['), hostlen);
+        host[hostlen] = '\0';
+        if (portstr && parse_port (portstr, port) < 0)
+                return -1;
+        return 0;
 }
 
 int
@@ -102,10 +169,18 @@ do_transparent_proxy (struct conn_s *connptr, pseudomap *hashofheaders,
         } else {
                 length = strlen (data);
                 request->host = (char *) safemalloc (length + 1);
-                if (sscanf (data, "%[^:]:%hu", request->host, &request->port) !=
-                    2) {
-                        strlcpy (request->host, data, length + 1);
-                        request->port = HTTP_PORT;
+                if (!request->host)
+                        return 0;
+                if (parse_host_header (data, request->host,
+                                       &request->port) < 0) {
+                        log_message (LOG_ERR,
+                                     "process_request: malformed Host header for %d",
+                                     connptr->client_fd);
+                        indicate_http_error (connptr, 400, "Bad Request",
+                                             "detail", "Malformed Host header",
+                                             "url", *url, NULL);
+                        safefree (request->host);
+                        return 0;
                 }
 
                 request->path = (char *) safemalloc (ulen + 1);
