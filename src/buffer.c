@@ -62,12 +62,19 @@ size_t buffer_space (struct buffer_s *b)
         return (space >= BUFFER_WATER_MARK) ? space : 0;
 }
 
-ssize_t read_buffer (int fd, struct buffer_s *b)
+ssize_t read_buffer_limit (int fd, struct buffer_s *b, size_t limit)
 {
-        size_t space = BUFFER_CAPACITY - b->size;
+        size_t space;
         ssize_t n;
 
-        if (space == 0 || !b)
+        if (!b)
+                return 0;
+
+        space = BUFFER_CAPACITY - b->size;
+        if (space > limit)
+                space = limit;
+
+        if (space == 0)
                 return 0;
 
         n = read (fd, get_data (b) + b->size, space);
@@ -85,6 +92,11 @@ ssize_t read_buffer (int fd, struct buffer_s *b)
         }
 
         return n;
+}
+
+ssize_t read_buffer (int fd, struct buffer_s *b)
+{
+        return read_buffer_limit (fd, b, BUFFER_CAPACITY);
 }
 
 ssize_t write_buffer (int fd, struct buffer_s *b)

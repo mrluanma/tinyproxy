@@ -1628,7 +1628,8 @@ static void relay_connection_buffered (struct conn_s *connptr)
         int server_eof, client_eof;
         int server_finished, client_finished;
 
-        server_read_open = client_read_open = 1;
+        server_read_open = connptr->content_length.server != 0;
+        client_read_open = 1;
         server_eof = client_eof = 0;
         server_finished = client_finished = 0;
 
@@ -1676,8 +1677,15 @@ static void relay_connection_buffered (struct conn_s *connptr)
                         break;
 
                 if (server_read_open && (fds[1].revents & MYPOLL_READ)) {
-                        bytes_received =
-                            read_buffer (connptr->server_fd, connptr->sbuffer);
+                        if (connptr->content_length.server > 0)
+                                bytes_received =
+                                    read_buffer_limit (connptr->server_fd,
+                                                       connptr->sbuffer,
+                                                       connptr->content_length.server);
+                        else
+                                bytes_received =
+                                    read_buffer (connptr->server_fd,
+                                                 connptr->sbuffer);
                         if (bytes_received == BUFFER_EOF) {
                                 server_read_open = 0;
                                 server_eof = 1;

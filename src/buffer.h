@@ -32,6 +32,7 @@ extern size_t buffer_size (struct buffer_s *buffptr);
 extern size_t buffer_space (struct buffer_s *buffptr);
 
 extern ssize_t read_buffer (int fd, struct buffer_s *buffptr);
+extern ssize_t read_buffer_limit (int fd, struct buffer_s *buffptr, size_t limit);
 extern ssize_t write_buffer (int fd, struct buffer_s *buffptr);
 
 #endif /* __BUFFER_H_ */
