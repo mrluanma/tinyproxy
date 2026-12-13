@@ -167,11 +167,12 @@ do_transparent_proxy (struct conn_s *connptr, pseudomap *hashofheaders,
                              "process_request: trans IP %s %s for %d",
                              request->method, *url, connptr->client_fd);
         } else {
+                int parsed_port;
+
                 length = strlen (data);
                 request->host = (char *) safemalloc (length + 1);
                 if (!request->host)
                         return 0;
-                int parsed_port;
 
                 if (parse_host_header (data, request->host,
                                        &parsed_port) < 0) {

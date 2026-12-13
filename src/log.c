@@ -113,7 +113,7 @@ void log_message (int level, const char *fmt, ...)
         struct tm tm_buf;
 
         char time_string[TIME_LENGTH];
-        char str[STRING_LENGTH];
+        char str[STRING_LENGTH + 128];
         char message[STRING_LENGTH];
 
         ssize_t ret = 0;
@@ -177,7 +177,7 @@ unlock_out:
                 strftime (time_string, TIME_LENGTH, "%b %d %H:%M:%S",
                           localtime_r (&nowtime.tv_sec, &tm_buf));
 
-                snprintf (str, STRING_LENGTH, "%-9s %s.%03lu [%ld]: ",
+                snprintf (str, sizeof (str), "%-9s %s.%03lu [%ld]: ",
                           syslog_level[level], time_string,
                           (unsigned long) nowtime.tv_nsec/1000000ul,
                           (long int) getpid ());
@@ -187,7 +187,7 @@ unlock_out:
                  * be added next.
                  */
                 p = str + strlen(str);
-                snprintf (p, STRING_LENGTH - strlen(str) - 1, "%s", message);
+                snprintf (p, sizeof (str) - strlen(str) - 1, "%s", message);
 
                 p = str + strlen(str);
                 *p = '\n';
