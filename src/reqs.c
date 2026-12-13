@@ -81,6 +81,15 @@
   ((len) > 0 && (header[0] == ' ' || header[0] == '\t'))
 
 /*
+ * Define maximum number of headers that we accept.
+ * This should be big enough to handle legitimate cases,
+ * but limited to avoid DoS.
+ */
+#define MAX_HEADERS 512
+#define MAX_HEADER_FIELD_SIZE (32 * 1024)
+#define MAX_HEADER_BLOCK_SIZE (128 * 1024)
+
+/*
  * Read in the first line from the client (the request line for HTTP
  * connections. The request line is allocated from the heap, but it must
  * be freed in another function.
@@ -573,6 +582,58 @@ ERROR_EXIT:
         return -1;
 }
 
+static int read_client_bytes_exact (struct conn_s *connptr, char *buffer,
+                                    size_t length)
+{
+        size_t done = 0;
+
+        while (done < length) {
+                ssize_t len = safe_read (connptr->client_fd,
+                                         buffer + done, length - done);
+                if (len <= 0)
+                        return -1;
+                done += len;
+        }
+        return 0;
+}
+
+static int validate_chunk_size_line (const char *buffer, long *chunklen)
+{
+        char *end, *line_end;
+        long value;
+
+        if (!isxdigit((unsigned char) buffer[0]))
+                return -1;
+
+        errno = 0;
+        value = strtol (buffer, &end, 16);
+        if (errno == ERANGE || end == buffer || value < 0 || value > 0x0fffffff)
+                return -1;
+
+        if (*end == ';') {
+                end++;
+                while (*end && *end != '\r' && *end != '\n') {
+                        unsigned char c = (unsigned char) *end;
+                        if (c != '\t' && (c < 0x20 || c == 0x7f))
+                                return -1;
+                        end++;
+                }
+        }
+
+        if (*end == '\r' && end[1] == '\n')
+                line_end = end + 2;
+        else if (*end == '\n')
+                line_end = end + 1;
+        else
+                return -1;
+
+        if (*line_end != '\0')
+                return -1;
+
+        *chunklen = value;
+        return 0;
+}
+
 /* pull chunked client data */
 static int pull_client_data_chunked (struct conn_s *connptr) {
         char *buffer = 0;
@@ -591,14 +652,51 @@ static int pull_client_data_chunked (struct conn_s *connptr) {
                                 goto ERROR_EXIT;
                 }
 
-                chunklen = strtol (buffer, (char**)0, 16);
-                /* prevent negative or huge values causing overflow */
-                if (chunklen < 0 || chunklen > 0x0fffffff) goto ERROR_EXIT;
-
-                if (pull_client_data (connptr, chunklen+2) < 0)
+                if (validate_chunk_size_line (buffer, &chunklen) < 0)
                         goto ERROR_EXIT;
 
-                if(!chunklen) break;
+                if (chunklen && pull_client_data (connptr, chunklen) < 0)
+                        goto ERROR_EXIT;
+
+                if (!chunklen) {
+                        size_t trailer_bytes = 0;
+                        unsigned int trailer_lines = 0;
+
+                        for (;;) {
+                                safefree(buffer);
+                                len = readline (connptr->client_fd, &buffer);
+                                if (len <= 0)
+                                        goto ERROR_EXIT;
+
+                                trailer_bytes += len;
+                                trailer_lines++;
+                                if (trailer_bytes > MAX_HEADER_BLOCK_SIZE ||
+                                    trailer_lines > MAX_HEADERS)
+                                        goto ERROR_EXIT;
+
+                                if (!connptr->error_variables) {
+                                        if (safe_write (connptr->server_fd, buffer, len) < 0)
+                                                goto ERROR_EXIT;
+                                }
+
+                                if (CHECK_CRLF (buffer, len))
+                                        break;
+                        }
+                        break;
+                }
+
+                {
+                        char crlf[2];
+
+                        if (read_client_bytes_exact (connptr, crlf, sizeof(crlf)) < 0)
+                                goto ERROR_EXIT;
+                        if (crlf[0] != '\r' || crlf[1] != '\n')
+                                goto ERROR_EXIT;
+                        if (!connptr->error_variables) {
+                                if (safe_write (connptr->server_fd, crlf, sizeof(crlf)) < 0)
+                                        goto ERROR_EXIT;
+                        }
+                }
         }
 
         safefree (buffer);
@@ -668,15 +766,6 @@ add_header_to_connection (pseudomap *hashofheaders, char *header, size_t len)
 
         return pseudomap_append (hashofheaders, header, sep) ? 1 : -1;
 }
-
-/*
- * Define maximum number of headers that we accept.
- * This should be big enough to handle legitimate cases,
- * but limited to avoid DoS.
- */
-#define MAX_HEADERS 512
-#define MAX_HEADER_FIELD_SIZE (32 * 1024)
-#define MAX_HEADER_BLOCK_SIZE (128 * 1024)
 
 /*
  * Read all the headers from the stream
