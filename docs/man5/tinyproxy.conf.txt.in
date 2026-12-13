@@ -70,7 +70,16 @@ connection that triggered the outgoing request.
 =item B<Timeout>
 
 The maximum number of seconds of inactivity a connection is
-allowed to have before it is closed by Tinyproxy.
+allowed to have before it is closed by Tinyproxy.  It also bounds
+each attempt to establish a TCP connection to a remote server,
+with a maximum connect wait of ten seconds.
+
+System resolver calls such as getaddrinfo() are not interruptible
+through this setting.  Slow or hostile DNS service can therefore
+still occupy a client thread until the operating system's resolver
+returns.  Operators exposing Tinyproxy to untrusted clients should
+use a reliable local resolver and size MaxClients with that limitation
+in mind.
 
 =item B<ErrorFile>
 
