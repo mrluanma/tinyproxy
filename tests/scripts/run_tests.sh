@@ -50,6 +50,15 @@ WEBSERVER_BIN=$SCRIPTS_DIR/$WEBSERVER_BIN_FILE
 WEBCLIENT_LOG=$LOG_DIR/webclient.log
 WEBCLIENT_BIN=$SCRIPTS_DIR/webclient.pl
 
+TINYPROXY_FEATURES=$($TINYPROXY_BIN -h 2>/dev/null)
+
+have_feature() {
+	case "$TINYPROXY_FEATURES" in
+	*"$1"*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
 provision_initial() {
 	if test -e "$TESTENV_DIR" ; then
 		TESTENV_DIR_OLD=$TESTENV_DIR.old
@@ -96,13 +105,20 @@ ConnectPort 443
 ConnectPort 563
 ConnectPort 32124
 #FilterURLs On
-Filter "$TINYPROXY_FILTER_FILE"
-XTinyproxy Yes
 AddHeader "X-My-Header1" "Powered by Tinyproxy"
 AddHeader "X-My-Header2" "Powered by Tinyproxy"
 AddHeader "X-My-Header3" "Powered by Tinyproxy"
-Upstream http 255.255.255.255:65535 ".invalid"
 EOF
+
+	if have_feature "Filtering" ; then
+		echo "Filter \"$TINYPROXY_FILTER_FILE\"" >>"$TINYPROXY_CONF_FILE"
+	fi
+	if have_feature "XTinyproxy header" ; then
+		echo "XTinyproxy Yes" >>"$TINYPROXY_CONF_FILE"
+	fi
+	if have_feature "Upstream proxy support" ; then
+		echo 'Upstream http 255.255.255.255:65535 ".invalid"' >>"$TINYPROXY_CONF_FILE"
+	fi
 
 cat << 'EOF' > "$TINYPROXY_FILTER_FILE"
 .*\.google-analytics\.com$
@@ -208,6 +224,27 @@ run_failure_webclient_request() {
 	return 1
 }
 
+
+run_proxy_regression_tests() {
+	if ! command -v python3 >/dev/null 2>&1 ; then
+		echo "python3 not found; skipping protocol regression tests"
+		return 0
+	fi
+
+	printf "running protocol regression tests...\n"
+	REGRESSION_LOG=$LOG_DIR/proxy-regression.log
+	python3 "$SCRIPTS_DIR/proxy_regression.py" \
+		--binary "$TINYPROXY_BIN" \
+		--template-dir "$TINYPROXY_DATA_DIR" \
+		--work-dir "$TESTENV_DIR/var/proxy-regression" \
+		> "$REGRESSION_LOG" 2>&1
+	REGRESSION_EXIT_CODE=$?
+	cat "$REGRESSION_LOG"
+	if test "$REGRESSION_EXIT_CODE" != "0" ; then
+		FAILED=$((FAILED + REGRESSION_EXIT_CODE))
+	fi
+}
+
 # "main"
 
 provision_initial
@@ -240,9 +277,13 @@ printf "checking bogus request..."
 run_failure_webclient_request 400 --method="BIG FART" "$TINYPROXY_IP:$TINYPROXY_PORT" "http://$WEBSERVER_IP:$WEBSERVER_PORT"
 test "$?" = "0" || FAILED=$((FAILED + 1))
 
-printf "testing connection to filtered domain..."
-run_failure_webclient_request 403 "$TINYPROXY_IP:$TINYPROXY_PORT" "http://badgoy.google-analytics.com/"
-test "$?" = "0" || FAILED=$((FAILED + 1))
+if have_feature "Filtering" ; then
+	printf "testing connection to filtered domain..."
+	run_failure_webclient_request 403 "$TINYPROXY_IP:$TINYPROXY_PORT" "http://badgoy.google-analytics.com/"
+	test "$?" = "0" || FAILED=$((FAILED + 1))
+else
+	echo "filtering not compiled in; skipping filtered-domain test"
+fi
 
 printf "requesting connect method to denied port..."
 run_failure_webclient_request 403 --method=CONNECT "$TINYPROXY_IP:$TINYPROXY_PORT" "localhost:12345"
@@ -259,7 +300,12 @@ else
 fi
 
 printf "testing unavailable backend..."
-run_failure_webclient_request 502 "$TINYPROXY_IP:$TINYPROXY_PORT" "http://bogus.invalid"
+if have_feature "Upstream proxy support" ; then
+	UNAVAILABLE_BACKEND_ERROR=502
+else
+	UNAVAILABLE_BACKEND_ERROR=500
+fi
+run_failure_webclient_request "$UNAVAILABLE_BACKEND_ERROR" "$TINYPROXY_IP:$TINYPROXY_PORT" "http://bogus.invalid"
 test "$?" = "0" || FAILED=$((FAILED + 1))
 }
 
@@ -267,12 +313,13 @@ basic_test
 reload_config
 basic_test
 ext_test
+run_proxy_regression_tests
 
 echo "$FAILED errors"
 
 if test "$TINYPROXY_TESTS_WAIT" = "yes"; then
 	echo "You can continue using the webserver and tinyproxy."
-	 rintf "hit <enter> to stop the servers and exit: "
+	printf "hit <enter> to stop the servers and exit: "
 	read -r READ
     echo "$READ" > /dev/null
 fi
