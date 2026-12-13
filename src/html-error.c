@@ -103,9 +103,8 @@ static void varsubst_sendline(struct conn_s *connptr, regex_t *re, char *p) {
 			memcpy(varname, p+1, l-2);
 			varname[l-2] = 0;
 			varval = lookup_variable(connptr->error_variables, varname);
-			if(varval) write_message(fd, "%s", varval);
-			else if(varval && !*varval) write_message(fd, "(unknown)");
-			else safe_write(fd, p, l);
+			if(varval && *varval) write_message(fd, "%s", varval);
+			else write_message(fd, "(unknown)");
 			p += l;
 		} else {
 			write_message(fd, "%s", p);
