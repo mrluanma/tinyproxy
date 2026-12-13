@@ -1000,6 +1000,7 @@ process_client_headers (struct conn_s *connptr, pseudomap *hashofheaders)
         static const char *skipheaders[] = {
                 "host",
                 "keep-alive",
+                "proxy-authorization",
                 "proxy-connection",
                 "te",
                 "trailers",
