@@ -664,9 +664,9 @@ add_header_to_connection (pseudomap *hashofheaders, char *header, size_t len)
         /* prevent multiple CL/TE headers from being inserted */
         if (check_duplicate_header(hashofheaders, header, "content-length") ||
             check_duplicate_header(hashofheaders, header, "transfer-encoding"))
-                return 0;
+                return 1;
 
-        return pseudomap_append (hashofheaders, header, sep);
+        return pseudomap_append (hashofheaders, header, sep) ? 1 : -1;
 }
 
 /*
@@ -674,7 +674,9 @@ add_header_to_connection (pseudomap *hashofheaders, char *header, size_t len)
  * This should be big enough to handle legitimate cases,
  * but limited to avoid DoS.
  */
-#define MAX_HEADERS 10000
+#define MAX_HEADERS 512
+#define MAX_HEADER_FIELD_SIZE (32 * 1024)
+#define MAX_HEADER_BLOCK_SIZE (128 * 1024)
 
 /*
  * Read all the headers from the stream
@@ -687,6 +689,7 @@ static int get_all_headers (int fd, pseudomap *hashofheaders)
         char *tmp;
         ssize_t linelen;
         ssize_t len = 0;
+        ssize_t total_len = 0;
         unsigned int double_cgi = FALSE;        /* boolean */
 
         assert (fd >= 0);
@@ -694,6 +697,13 @@ static int get_all_headers (int fd, pseudomap *hashofheaders)
 
         for (count = 0; count < MAX_HEADERS; count++) {
                 if ((linelen = readline (fd, &line)) <= 0) {
+                        safefree (header);
+                        safefree (line);
+                        return -1;
+                }
+
+                total_len += linelen;
+                if (total_len > MAX_HEADER_BLOCK_SIZE) {
                         safefree (header);
                         safefree (line);
                         return -1;
@@ -745,6 +755,12 @@ static int get_all_headers (int fd, pseudomap *hashofheaders)
                 /*
                  * Append the new line to the current header field.
                  */
+                if (len + linelen > MAX_HEADER_FIELD_SIZE) {
+                        safefree (header);
+                        safefree (line);
+                        return -1;
+                }
+
                 tmp = (char *) saferealloc (header, len + linelen);
                 if (tmp == NULL) {
                         safefree (header);
