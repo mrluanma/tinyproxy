@@ -178,7 +178,8 @@ static int strip_return_port (char *host)
 {
         char *ptr1;
         char *ptr2;
-        unsigned port;
+        char *end;
+        unsigned long port;
 
         ptr1 = strrchr (host, ':');
         if (ptr1 == NULL)
@@ -191,11 +192,19 @@ static int strip_return_port (char *host)
 
         *ptr1++ = '\0';
 
-        port = atoi(ptr1);
-        /* check that port string is in the valid range 1-0xffff) */
-        if(strlen(ptr1) > 5 || (port & 0xffff0000)) return 0;
+        if (!*ptr1)
+                return -1;
+        for (ptr2 = ptr1; *ptr2; ptr2++) {
+                if (!isdigit ((unsigned char) *ptr2))
+                        return -1;
+        }
 
-        return port;
+        errno = 0;
+        port = strtoul (ptr1, &end, 10);
+        if (errno || *end || port == 0 || port > 65535)
+                return -1;
+
+        return (int) port;
 }
 
 /*
@@ -237,6 +246,8 @@ static int extract_url (const char *url, int default_port,
 
         /* Find a proper port in www.site.com:8001 URLs */
         port = strip_return_port (request->host);
+        if (port < 0)
+                goto ERROR_EXIT;
         request->port = (port != 0) ? port : default_port;
 
         /* Remove any surrounding '[' and ']' from IPv6 literals */
