@@ -803,54 +803,79 @@ static int remove_connection_headers (pseudomap *hashofheaders)
                 "transfer-encoding"
         };
 
-        char *data;
-        char *ptr;
+        char *data, *header_name, *tokens, *ptr;
+        size_t iter;
+        size_t tokens_len = 1;
         ssize_t len;
-        int i,j,df;
+        int i, j, df;
 
-        for (i = 0; i != (sizeof (headers) / sizeof (char *)); ++i) {
-                /* Look for the connection header.  If it's not found,
-                   check the next one. */
-                data = pseudomap_find(hashofheaders, headers[i]);
-
-                if (!data)
-                        continue;
-
-                len = strlen(data);
-
-                /*
-                 * Go through the data line and replace any special characters
-                 * with a NULL.
-                 */
-                ptr = data;
-                while ((ptr = strpbrk (ptr, "()<>@,;:\\\"/[]?={} \t")))
-                        *ptr++ = '\0';
-
-                /*
-                 * All the tokens are separated by NULLs.  Now go through the
-                 * token and remove them from the hashofheaders.
-                 */
-                ptr = data;
-                while (ptr < data + len) {
-                        df = 0;
-                        /* check that ptr isn't one of headers to prevent
-                           double-free (CVE-2023-49606) */
-                        for (j = 0; j != (sizeof (headers) / sizeof (char *)); ++j)
-                                if(!strcasecmp(ptr, headers[j])) df = 1;
-                        for (j = 0; j != (sizeof (protected_headers) / sizeof (char *)); ++j)
-                                if(!strcasecmp(ptr, protected_headers[j])) df = 1;
-                        if (!df) pseudomap_remove (hashofheaders, ptr);
-
-                        /* Advance ptr to the next token */
-                        ptr += strlen (ptr) + 1;
-                        while (ptr < data + len && *ptr == '\0')
-                                ptr++;
+        /* Concatenate every duplicate Connection/Proxy-Connection value
+           before removing anything.  Iterating the pseudomap while deleting
+           nominated headers could otherwise shift entries and skip a duplicate
+           connection header. */
+        iter = 0;
+        while ((iter = pseudomap_next(hashofheaders, iter, &header_name, &data))) {
+                for (i = 0; i != (sizeof (headers) / sizeof (char *)); ++i) {
+                        if (!strcasecmp(header_name, headers[i])) {
+                                tokens_len += strlen(data) + 1;
+                                break;
+                        }
                 }
+        }
+        if (tokens_len == 1)
+                return 0;
 
-                /* Now remove the connection header it self. */
-                pseudomap_remove (hashofheaders, headers[i]);
+        tokens = (char *) safemalloc(tokens_len);
+        if (!tokens)
+                return -1;
+        tokens[0] = '\0';
+
+        iter = 0;
+        while ((iter = pseudomap_next(hashofheaders, iter, &header_name, &data))) {
+                for (i = 0; i != (sizeof (headers) / sizeof (char *)); ++i) {
+                        if (!strcasecmp(header_name, headers[i])) {
+                                strcat(tokens, data);
+                                strcat(tokens, ",");
+                                break;
+                        }
+                }
         }
 
+        for (i = 0; i != (sizeof (headers) / sizeof (char *)); ++i)
+                pseudomap_remove (hashofheaders, headers[i]);
+
+        len = strlen(tokens);
+
+        /*
+         * Go through the data line and replace any special characters
+         * with a NULL.
+         */
+        ptr = tokens;
+        while ((ptr = strpbrk (ptr, "()<>@,;:\\\"/[]?={} \t")))
+                *ptr++ = '\0';
+
+        /*
+         * All the tokens are separated by NULLs.  Now go through the
+         * token and remove them from the hashofheaders.
+         */
+        ptr = tokens;
+        while (ptr < tokens + len) {
+                df = 0;
+                /* check that ptr isn't one of headers to prevent
+                   double-free (CVE-2023-49606) */
+                for (j = 0; j != (sizeof (headers) / sizeof (char *)); ++j)
+                        if(!strcasecmp(ptr, headers[j])) df = 1;
+                for (j = 0; j != (sizeof (protected_headers) / sizeof (char *)); ++j)
+                        if(!strcasecmp(ptr, protected_headers[j])) df = 1;
+                if (!df) pseudomap_remove (hashofheaders, ptr);
+
+                /* Advance ptr to the next token */
+                ptr += strlen (ptr) + 1;
+                while (ptr < tokens + len && *ptr == '\0')
+                        ptr++;
+        }
+
+        safefree(tokens);
         return 0;
 }
 
