@@ -171,8 +171,10 @@ do_transparent_proxy (struct conn_s *connptr, pseudomap *hashofheaders,
                 request->host = (char *) safemalloc (length + 1);
                 if (!request->host)
                         return 0;
+                int parsed_port;
+
                 if (parse_host_header (data, request->host,
-                                       &request->port) < 0) {
+                                       &parsed_port) < 0) {
                         log_message (LOG_ERR,
                                      "process_request: malformed Host header for %d",
                                      connptr->client_fd);
@@ -182,6 +184,7 @@ do_transparent_proxy (struct conn_s *connptr, pseudomap *hashofheaders,
                         safefree (request->host);
                         return 0;
                 }
+                request->port = parsed_port;
 
                 request->path = (char *) safemalloc (ulen + 1);
                 strlcpy (request->path, *url, ulen + 1);
