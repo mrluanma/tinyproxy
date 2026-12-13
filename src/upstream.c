@@ -456,10 +456,11 @@ sweep_emit (struct sweep_ctx *ctx, struct u128 start, struct u128 end,
 static int
 sweep_ranges (struct sweep_ctx *ctx, const struct u128 *starts,
               const struct u128 *ends, struct upstream *const *ups,
-              size_t ncand)
+              const size_t *idxs, size_t ncand)
 {
         struct u128 stack_end[129];
-        struct upstream *stack_up[129];
+        struct upstream *winner_up[129];
+        size_t winner_idx[129];
         int depth = 0;
         struct u128 cur, max;
         int have_cur = 0;
@@ -469,13 +470,9 @@ sweep_ranges (struct sweep_ctx *ctx, const struct u128 *starts,
         max.hi = max.lo = ~(uint64_t) 0;
 
         for (i = 0; i < ncand; i++) {
-                /* skip exact duplicate of previous candidate */
-                if (i && u128_eq (starts[i], starts[i - 1])
-                    && u128_eq (ends[i], ends[i - 1]))
-                        continue;
                 while (depth && u128_cmp (stack_end[depth - 1], starts[i]) < 0) {
                         if (sweep_emit (ctx, cur, stack_end[depth - 1],
-                                        stack_up[depth - 1]) < 0)
+                                        winner_up[depth - 1]) < 0)
                                 return -1;
                         cur = u128_inc (stack_end[depth - 1]);
                         depth--;
@@ -484,11 +481,21 @@ sweep_ranges (struct sweep_ctx *ctx, const struct u128 *starts,
                     && u128_cmp (cur, starts[i]) < 0) {
                         struct u128 gap_end = u128_dec (starts[i]);
                         if (sweep_emit (ctx, cur, gap_end,
-                                        stack_up[depth - 1]) < 0)
+                                        winner_up[depth - 1]) < 0)
                                 return -1;
                 }
+
+                /* CIDR overlaps are always nested.  Non-default upstreams
+                   are prepended as they are parsed, so the lowest list index
+                   in the containment chain is the last-configured rule. */
+                if (depth == 0 || idxs[i] <= winner_idx[depth - 1]) {
+                        winner_idx[depth] = idxs[i];
+                        winner_up[depth] = ups[i];
+                } else {
+                        winner_idx[depth] = winner_idx[depth - 1];
+                        winner_up[depth] = winner_up[depth - 1];
+                }
                 stack_end[depth] = ends[i];
-                stack_up[depth] = ups[i];
                 depth++;
                 cur = starts[i];
                 have_cur = 1;
@@ -496,7 +503,7 @@ sweep_ranges (struct sweep_ctx *ctx, const struct u128 *starts,
         while (depth) {
                 int end_is_max = u128_eq (stack_end[depth - 1], max);
                 if (sweep_emit (ctx, cur, stack_end[depth - 1],
-                                stack_up[depth - 1]) < 0)
+                                winner_up[depth - 1]) < 0)
                         return -1;
                 if (end_is_max)
                         break;  /* cur would wrap to 0 */
@@ -636,6 +643,7 @@ upstream_ranges_build (struct upstream **upstream_list_ptr)
         struct sweep_ctx ctx;
         struct u128 *starts = NULL, *ends = NULL;
         struct upstream **ups = NULL;
+        size_t *rule_idxs = NULL;
         int is6_pass;
 
         for (up = upstream_list; up; up = up->next, idx++) {
@@ -744,7 +752,8 @@ upstream_ranges_build (struct upstream **upstream_list_ptr)
                 starts = safemalloc (nc * sizeof (*starts));
                 ends = safemalloc (nc * sizeof (*ends));
                 ups = safemalloc (nc * sizeof (*ups));
-                if (!starts || !ends || !ups)
+                rule_idxs = safemalloc (nc * sizeof (*rule_idxs));
+                if (!starts || !ends || !ups || !rule_idxs)
                         goto oom_lists;
                 if (is6_pass)
                         qsort (c6, n6, sizeof (*c6), cand6_cmp);
@@ -755,12 +764,14 @@ upstream_ranges_build (struct upstream **upstream_list_ptr)
                                 starts[i] = c6[i].start;
                                 ends[i] = c6[i].end;
                                 ups[i] = c6[i].up;
+                                rule_idxs[i] = c6[i].idx;
                         } else {
                                 starts[i].hi = 0;
                                 starts[i].lo = c4[i].start;
                                 ends[i].hi = 0;
                                 ends[i].lo = c4[i].end;
                                 ups[i] = c4[i].up;
+                                rule_idxs[i] = c4[i].idx;
                         }
                 }
                 ctx.pieces = NULL;
@@ -769,13 +780,18 @@ upstream_ranges_build (struct upstream **upstream_list_ptr)
                 ctx.elemsz = is6_pass ? sizeof (struct upstream_range6)
                              : sizeof (struct upstream_range4);
                 ctx.is6 = is6_pass;
-                if (sweep_ranges (&ctx, starts, ends, ups, nc) < 0) {
+                if (sweep_ranges (&ctx, starts, ends, ups, rule_idxs, nc) < 0) {
                         safefree (ctx.pieces);
                         goto oom_lists;
                 }
                 safefree (starts);
+                starts = NULL;
                 safefree (ends);
+                ends = NULL;
                 safefree (ups);
+                ups = NULL;
+                safefree (rule_idxs);
+                rule_idxs = NULL;
                 if (is6_pass) {
                         npieces = merge_pieces6 (ctx.pieces, ctx.n);
                         ranges->v6 = saferealloc (ctx.pieces,
@@ -808,6 +824,7 @@ oom_lists:
         safefree (starts);
         safefree (ends);
         safefree (ups);
+        safefree (rule_idxs);
         safefree (ranges->v4);
         safefree (ranges->v6);
         safefree (ranges);
