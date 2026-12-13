@@ -154,6 +154,8 @@ int update_stats (status_t update_level)
                 break;
         case STAT_OPEN:
                 ++stats->num_open;
+                break;
+        case STAT_REQUEST:
                 ++stats->num_reqs;
                 break;
         case STAT_CLOSE:

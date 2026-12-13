@@ -123,6 +123,7 @@ retry:
 
         log_message (LOG_CONN, "Request (file descriptor %d): %s",
                      connptr->client_fd, connptr->request_line);
+        update_stats (STAT_REQUEST);
 
         return 0;
 }
