@@ -659,13 +659,13 @@ static int pull_client_data_chunked (struct conn_s *connptr) {
                 if (len <= 0)
                         goto ERROR_EXIT;
 
+                if (validate_chunk_size_line (buffer, &chunklen) < 0)
+                        goto ERROR_EXIT;
+
                 if (!connptr->error_variables) {
                         if (safe_write (connptr->server_fd, buffer, len) < 0)
                                 goto ERROR_EXIT;
                 }
-
-                if (validate_chunk_size_line (buffer, &chunklen) < 0)
-                        goto ERROR_EXIT;
 
                 if (chunklen && pull_client_data (connptr, chunklen) < 0)
                         goto ERROR_EXIT;
