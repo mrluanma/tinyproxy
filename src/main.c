@@ -196,9 +196,40 @@ get_id (char *str)
 static void
 change_user (const char *program)
 {
-        if (config->group && strlen (config->group) > 0) {
-                int gid = get_id (config->group);
+        int uid = -1, gid = -1;
+        int have_user = config->user && strlen (config->user) > 0;
+        int have_group = config->group && strlen (config->group) > 0;
 
+        if (have_user) {
+                uid = get_id (config->user);
+                if (uid < 0) {
+                        struct passwd *thisuser = getpwnam (config->user);
+
+                        if (!thisuser) {
+                                fprintf (stderr,
+                                         "%s: Unable to find user \"%s\".\n",
+                                         program, config->user);
+                                exit (EX_NOUSER);
+                        }
+
+                        uid = thisuser->pw_uid;
+                        if (!have_group)
+                                gid = thisuser->pw_gid;
+                } else if (!have_group) {
+                        struct passwd *thisuser = getpwuid (uid);
+
+                        if (!thisuser) {
+                                fprintf (stderr,
+                                         "%s: Unable to determine the primary group for user \"%s\".\n",
+                                         program, config->user);
+                                exit (EX_NOUSER);
+                        }
+                        gid = thisuser->pw_gid;
+                }
+        }
+
+        if (have_group) {
+                gid = get_id (config->group);
                 if (gid < 0) {
                         struct group *thisgroup = getgrnam (config->group);
 
@@ -211,16 +242,20 @@ change_user (const char *program)
 
                         gid = thisgroup->gr_gid;
                 }
+        }
 
+        if (gid >= 0) {
                 if (setgid (gid) < 0) {
                         fprintf (stderr,
                                  "%s: Unable to change to group \"%s\".\n",
-                                 program, config->group);
+                                 program,
+                                 have_group ? config->group : "primary");
                         exit (EX_NOPERM);
                 }
 
 #ifdef HAVE_SETGROUPS
-                /* Drop all supplementary groups, otherwise these are inherited from the calling process */
+                /* Drop all supplementary groups, otherwise these are inherited
+                   from the calling process. */
                 if (setgroups (0, NULL) < 0) {
                         fprintf (stderr,
                                  "%s: Unable to drop supplementary groups.\n",
@@ -229,26 +264,15 @@ change_user (const char *program)
                 }
 #endif
 
-                log_message (LOG_INFO, "Now running as group \"%s\".",
-                             config->group);
+                if (have_group)
+                        log_message (LOG_INFO, "Now running as group \"%s\".",
+                                     config->group);
+                else
+                        log_message (LOG_INFO,
+                                     "Now running as primary group %d.", gid);
         }
 
-        if (config->user && strlen (config->user) > 0) {
-                int uid = get_id (config->user);
-
-                if (uid < 0) {
-                        struct passwd *thisuser = getpwnam (config->user);
-
-                        if (!thisuser) {
-                                fprintf (stderr,
-                                         "%s: Unable to find user \"%s\".\n",
-                                         program, config->user);
-                                exit (EX_NOUSER);
-                        }
-
-                        uid = thisuser->pw_uid;
-                }
-
+        if (uid >= 0) {
                 if (setuid (uid) < 0) {
                         fprintf (stderr,
                                  "%s: Unable to change to user \"%s\".\n",
