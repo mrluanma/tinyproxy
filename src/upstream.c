@@ -903,6 +903,23 @@ upstream_ranges_free (struct upstream_ranges *ranges)
         safefree (ranges);
 }
 
+static void
+sockaddr_to_mapped_ip (const struct sockaddr *sa, unsigned char ip[IPV6_LEN])
+{
+        memset (ip, 0, IPV6_LEN);
+        if (sa->sa_family == AF_INET) {
+                const struct sockaddr_in *sin = (const struct sockaddr_in *) sa;
+
+                ip[10] = 0xff;
+                ip[11] = 0xff;
+                memcpy (ip + 12, &sin->sin_addr, 4);
+        } else if (sa->sa_family == AF_INET6) {
+                const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *) sa;
+
+                memcpy (ip, &sin6->sin6_addr, IPV6_LEN);
+        }
+}
+
 /*
  * Check if a host is in the upstream list
  */
@@ -939,25 +956,27 @@ struct upstream *upstream_get (char *host, struct upstream *up,
                 }
         }
 
-        /* If host is a domain name, resolve and check CIDR ranges */
+        /* If host is a domain name, resolve and check CIDR ranges.  The
+           connection attempt uses AF_UNSPEC and may select any address in
+           resolver order, so examine every answer rather than only the
+           first IPv4 result. */
         if (!is_ip && ranges) {
-                struct addrinfo hints, *res = NULL;
+                struct addrinfo hints, *res = NULL, *curres;
                 int n;
-                char ipbuf[16] = {0};
                 unsigned char resolved_ip[IPV6_LEN];
 
                 memset (&hints, 0, sizeof (struct addrinfo));
-                hints.ai_family = AF_INET;
+                hints.ai_family = AF_UNSPEC;
                 hints.ai_socktype = SOCK_STREAM;
 
                 n = getaddrinfo (host, NULL, &hints, &res);
                 if (n == 0) {
-                        get_ip_string (res->ai_addr, ipbuf, sizeof (ipbuf));
-                        freeaddrinfo (res);
-
-                        if (ipbuf[0] && full_inet_pton (ipbuf, resolved_ip) > 0)
+                        for (curres = res; curres; curres = curres->ai_next) {
+                                sockaddr_to_mapped_ip (curres->ai_addr, resolved_ip);
                                 match = upstream_ranges_lookup_ip (ranges, resolved_ip);
-                } else if (res) {
+                                if (match)
+                                        break;
+                        }
                         freeaddrinfo (res);
                 }
 
