@@ -90,6 +90,31 @@ insert_acl (char *location, acl_access_t access_type, acl_list_t *access_list)
         return 0;
 }
 
+static int hostname_resolves_to_ip (const char *hostname, const char *ip_address)
+{
+        struct addrinfo hints, *res, *ressave;
+        char ipbuf[512];
+        int match = FALSE;
+
+        memset (&hints, 0, sizeof (hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo (hostname, NULL, &hints, &res) != 0)
+                return FALSE;
+
+        ressave = res;
+        do {
+                get_ip_string (res->ai_addr, ipbuf, sizeof (ipbuf));
+                if (strcmp (ip_address, ipbuf) == 0) {
+                        match = TRUE;
+                        break;
+                }
+        } while ((res = res->ai_next) != NULL);
+
+        freeaddrinfo (ressave);
+        return match;
+}
+
 /*
  * This function is called whenever a "string" access control is found in
  * the ACL.  From here we do both a text based string comparison, along with
@@ -145,11 +170,24 @@ acl_string_processing (struct acl_s *acl, const char *ip_address,
 
 STRING_TEST:
         if(string_addr[0] == 0) {
+                socklen_t addrlen;
+
                 /* only do costly hostname resolution when it is absolutely needed,
                    and only once */
-                if(getnameinfo ((void *) addr, sizeof (*addr),
+                addrlen = SOCKADDR_UNION_AF(addr) == AF_INET6 ?
+                          sizeof (struct sockaddr_in6) : sizeof (struct sockaddr_in);
+                if(getnameinfo ((void *) addr, addrlen,
                                 string_addr, HOSTNAME_LENGTH, NULL, 0, 0) != 0)
                         return -1;
+
+                /* A PTR record is controlled by the owner of the reverse
+                   zone, not by the owner of the hostname it claims to be.
+                   Trust it only after the forward lookup confirms the
+                   original client address. */
+                if (!hostname_resolves_to_ip (string_addr, ip_address)) {
+                        string_addr[0] = '\0';
+                        return -1;
+                }
         }
 
         /*
