@@ -34,9 +34,11 @@ enum filter_options {
 #define FILTER_TYPE_MASK \
     (FILTER_OPT_TYPE_BRE | FILTER_OPT_TYPE_ERE | FILTER_OPT_TYPE_FNMATCH)
 
-extern void filter_init (void);
-extern void filter_destroy (void);
-extern void filter_reload (void);
-extern int filter_run (const char *str);
+struct filterset;
+struct config_s;
+
+struct filterset *filter_compile (const char *path, unsigned int opts);
+void filterset_free (struct filterset *set);
+int filter_run (struct config_s *conf, const char *str);
 
 #endif

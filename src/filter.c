@@ -35,42 +35,57 @@
 
 #define FILTER_BUFFER_LEN (512)
 
-static int err;
-
-struct filter_list {
+struct filter_rule {
         union {
                 regex_t cpatb;
                 char *pattern;
         } u;
 };
 
-static sblist *fl = NULL;
-static int already_init = 0;
+struct filterset {
+        sblist *rules;
+        unsigned int opts;
+};
+
+static void filter_rule_free (struct filter_rule *rule, unsigned int opts)
+{
+        if (opts & FILTER_OPT_TYPE_FNMATCH)
+                safefree(rule->u.pattern);
+        else
+                regfree (&rule->u.cpatb);
+}
 
 /*
- * Initializes a list of strings containing hosts/urls to be filtered
+ * Compile a filter file into an immutable snapshot.  Workers can safely
+ * use the snapshot while a later configuration generation is being built.
  */
-void filter_init (void)
+struct filterset *filter_compile (const char *path, unsigned int opts)
 {
         FILE *fd;
-        struct filter_list fe;
+        struct filter_rule rule;
         char buf[FILTER_BUFFER_LEN];
         char *s, *start;
         int cflags, lineno = 0;
+        struct filterset *set;
 
-        if (fl || already_init) {
-                return;
-        }
-
-        fd = fopen (config->filter, "r");
+        fd = fopen (path, "r");
         if (!fd) {
-                perror ("filter file");
-                exit (EX_DATAERR);
+                fprintf (stderr, "filter file %s: %s\n", path, strerror(errno));
+                return NULL;
         }
+
+        set = safecalloc (1, sizeof(*set));
+        if (!set)
+                goto error_close;
+        set->opts = opts;
+        set->rules = sblist_new(sizeof(struct filter_rule),
+                                4096/sizeof(struct filter_rule));
+        if (!set->rules)
+                goto error_set;
 
         cflags = REG_NEWLINE | REG_NOSUB;
-        cflags |= (REG_EXTENDED * !!(config->filter_opts & FILTER_OPT_TYPE_ERE));
-        cflags |= (REG_ICASE * !(config->filter_opts & FILTER_OPT_CASESENSITIVE));
+        cflags |= (REG_EXTENDED * !!(opts & FILTER_OPT_TYPE_ERE));
+        cflags |= (REG_ICASE * !(opts & FILTER_OPT_CASESENSITIVE));
 
         while (fgets (buf, FILTER_BUFFER_LEN, fd)) {
                 ++lineno;
@@ -105,94 +120,83 @@ void filter_init (void)
                 if (*s == '\0')
                         continue;
 
-                if (!fl) fl = sblist_new(sizeof(struct filter_list),
-                                         4096/sizeof(struct filter_list));
-
-                if (config->filter_opts & FILTER_OPT_TYPE_FNMATCH) {
-                        fe.u.pattern = safestrdup(s);
-                        if (!fe.u.pattern) goto oom;
+                memset(&rule, 0, sizeof(rule));
+                if (opts & FILTER_OPT_TYPE_FNMATCH) {
+                        rule.u.pattern = safestrdup(s);
+                        if (!rule.u.pattern)
+                                goto error_rules;
                 } else {
-
-                        err = regcomp (&fe.u.cpatb, s, cflags);
+                        int err = regcomp (&rule.u.cpatb, s, cflags);
                         if (err != 0) {
-                                if (err == REG_ESPACE) goto oom;
                                 fprintf (stderr,
                                          "Bad regex in %s: line %d - %s\n",
-                                         config->filter, lineno, s);
-                                exit (EX_DATAERR);
+                                         path, lineno, s);
+                                goto error_rules;
                         }
                 }
-                if (!sblist_add(fl, &fe)) {
-                oom:;
-                        fprintf (stderr,
-                                 "out of memory parsing filter file %s: line %d\n",
-                                 config->filter, lineno);
-                        exit (EX_DATAERR);
+                if (!sblist_add(set->rules, &rule)) {
+                        filter_rule_free (&rule, opts);
+                        goto error_rules;
                 }
         }
         if (ferror (fd)) {
-                perror ("fgets");
-                exit (EX_DATAERR);
+                fprintf (stderr, "error reading filter file %s: %s\n",
+                         path, strerror(errno));
+                goto error_rules;
         }
         fclose (fd);
+        return set;
 
-        already_init = 1;
+error_rules:
+        while (sblist_getsize(set->rules)) {
+                struct filter_rule *p = sblist_get(set->rules,
+                                                   sblist_getsize(set->rules) - 1);
+                filter_rule_free (p, opts);
+                --set->rules->count;
+        }
+        sblist_free(set->rules);
+error_set:
+        safefree(set);
+error_close:
+        fclose(fd);
+        return NULL;
 }
 
-/* unlink the list */
-void filter_destroy (void)
+void filterset_free (struct filterset *set)
 {
-        struct filter_list *p;
         size_t i;
 
-        if (already_init) {
-                if (fl) {
-                        for (i = 0; i < sblist_getsize(fl); ++i) {
-                                p = sblist_get(fl, i);
-                                if (config->filter_opts & FILTER_OPT_TYPE_FNMATCH)
-                                        safefree(p->u.pattern);
-                                else
-                                        regfree (&p->u.cpatb);
-                        }
-                        sblist_free(fl);
-                }
-                fl = NULL;
-                already_init = 0;
+        if (!set)
+                return;
+        if (set->rules) {
+                for (i = 0; i < sblist_getsize(set->rules); ++i)
+                        filter_rule_free (sblist_get(set->rules, i), set->opts);
+                sblist_free(set->rules);
         }
-}
-
-/**
- * reload the filter file if filtering is enabled
- */
-void filter_reload (void)
-{
-        if (config->filter) {
-                log_message (LOG_NOTICE, "Re-reading filter file.");
-                filter_destroy ();
-                filter_init ();
-        }
+        safefree(set);
 }
 
 /* Return 0 to allow, non-zero to block */
-int filter_run (const char *str)
+int filter_run (struct config_s *conf, const char *str)
 {
-        struct filter_list *p;
+        struct filter_rule *p;
+        struct filterset *set = conf->filterset;
         size_t i;
         int result;
 
-        if (!fl || !already_init)
+        if (!set)
                 goto COMMON_EXIT;
 
-        for (i = 0; i < sblist_getsize(fl); ++i) {
-                p = sblist_get(fl, i);
-                if (config->filter_opts & FILTER_OPT_TYPE_FNMATCH)
+        for (i = 0; i < sblist_getsize(set->rules); ++i) {
+                p = sblist_get(set->rules, i);
+                if (set->opts & FILTER_OPT_TYPE_FNMATCH)
                         result = fnmatch (p->u.pattern, str, 0);
                 else
                         result =
                             regexec (&p->u.cpatb, str, (size_t) 0, (regmatch_t *) 0, 0);
 
                 if (result == 0) {
-                        if (!(config->filter_opts & FILTER_OPT_DEFAULT_DENY))
+                        if (!(set->opts & FILTER_OPT_DEFAULT_DENY))
                                 return 1;
                         else
                                 return 0;
@@ -200,7 +204,7 @@ int filter_run (const char *str)
         }
 
 COMMON_EXIT:
-        if (!(config->filter_opts & FILTER_OPT_DEFAULT_DENY))
+        if (!(conf->filter_opts & FILTER_OPT_DEFAULT_DENY))
                 return 0;
         else
                 return 1;

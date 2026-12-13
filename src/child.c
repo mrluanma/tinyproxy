@@ -156,10 +156,6 @@ void child_main_loop (void)
 
                         reload_config (1);
 
-#ifdef FILTER_ENABLE
-                        filter_reload ();
-#endif /* FILTER_ENABLE */
-
                         received_sighup = FALSE;
                 }
 

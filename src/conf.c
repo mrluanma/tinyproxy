@@ -326,6 +326,7 @@ void free_config (struct config_s *conf)
         stringlist_free(conf->listen_addrs);
         stringlist_free(conf->bind_addrs);
 #ifdef FILTER_ENABLE
+        filterset_free (conf->filterset);
         safefree (conf->filter);
 #endif                          /* FILTER_ENABLE */
 #ifdef REVERSE_SUPPORT

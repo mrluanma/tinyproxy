@@ -513,7 +513,7 @@ got_stathost:
          */
         if (config->filter) {
                 int fu = config->filter_opts & FILTER_OPT_URL;
-                ret = filter_run (fu ? url : request->host);
+                ret = filter_run (config, fu ? url : request->host);
 
                 if (ret) {
                         update_stats (STAT_DENIED);

@@ -52,6 +52,7 @@ struct config_s {
 #ifdef FILTER_ENABLE
         char *filter;
         unsigned int filter_opts; /* enum filter_options */
+        struct filterset *filterset;
 #endif                          /* FILTER_ENABLE */
 #ifdef XTINYPROXY_ENABLE
         unsigned int add_xtinyproxy; /* boolean */

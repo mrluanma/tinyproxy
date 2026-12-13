@@ -283,6 +283,15 @@ int reload_config (int reload_logging)
 
         ret = reload_config_file (config_file, c_next);
 
+#ifdef FILTER_ENABLE
+        if (ret == 0 && c_next->filter) {
+                c_next->filterset = filter_compile (c_next->filter,
+                                                    c_next->filter_opts);
+                if (!c_next->filterset)
+                        ret = -1;
+        }
+#endif
+
         if (ret == 0) {
                 c_next->refcount = 1;
                 old = config;
@@ -391,11 +400,6 @@ main (int argc, char **argv)
 
         setup_sig(SIGPIPE, SIG_IGN, "SIGPIPE", argv[0]);
 
-#ifdef FILTER_ENABLE
-        if (config->filter)
-                filter_init ();
-#endif /* FILTER_ENABLE */
-
         /* Start listening on the selected port. */
         if (child_listening_sockets(config->listen_addrs, config->port) < 0) {
                 fprintf (stderr, "%s: Could not create listening sockets.\n",
@@ -463,11 +467,6 @@ main (int argc, char **argv)
                              "Could not remove PID file \"%s\": %s.",
                              config->pidpath, strerror (errno));
         }
-
-#ifdef FILTER_ENABLE
-        if (config->filter)
-                filter_destroy ();
-#endif /* FILTER_ENABLE */
 
         shutdown_logging ();
 
