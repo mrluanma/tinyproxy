@@ -124,6 +124,61 @@ void free_reversepath_list (struct reversepath *reverse)
         }
 }
 
+static char *reverse_magic_cookie_value (const char *cookie)
+{
+        const char *p = cookie;
+        size_t namelen = strlen (REVERSE_COOKIE);
+
+        while (*p) {
+                const char *name, *name_end, *eq, *value, *end;
+
+                while (*p == ';' || isspace ((unsigned char) *p))
+                        p++;
+                name = p;
+                eq = strchr (p, '=');
+                if (!eq)
+                        return NULL;
+                name_end = eq;
+                while (name_end > name && isspace ((unsigned char) name_end[-1]))
+                        name_end--;
+                value = eq + 1;
+                while (isspace ((unsigned char) *value))
+                        value++;
+                end = strchr (value, ';');
+                if (!end)
+                        end = value + strlen (value);
+                while (end > value && isspace ((unsigned char) end[-1]))
+                        end--;
+
+                if ((size_t) (name_end - name) == namelen
+                    && memcmp (name, REVERSE_COOKIE, namelen) == 0) {
+                        char *result = safemalloc ((size_t) (end - value) + 1);
+
+                        if (!result)
+                                return NULL;
+                        memcpy (result, value, end - value);
+                        result[end - value] = '\0';
+                        return result;
+                }
+
+                p = strchr (eq, ';');
+                if (!p)
+                        break;
+        }
+        return NULL;
+}
+
+static struct reversepath *reversepath_exact_get (const char *path,
+                                                  struct reversepath *reverse)
+{
+        while (reverse) {
+                if (strcmp (path, reverse->path) == 0)
+                        return reverse;
+                reverse = reverse->next;
+        }
+        return NULL;
+}
+
 /*
  * Rewrite the URL for reverse proxying.
  */
@@ -156,12 +211,16 @@ char *reverse_rewrite_url (struct conn_s *connptr, pseudomap *hashofheaders,
                            && (cookie = pseudomap_find (hashofheaders,
                                                     "cookie"))) {
 
-                        /* No match - try the magical tracking cookie next */
-                        if ((cookieval = strstr (cookie, REVERSE_COOKIE "="))
-                            && (reverse =
-                                reversepath_get (cookieval +
-                                                 strlen (REVERSE_COOKIE) + 1,
-                                                 config->reversepath_list)))
+                        /* No match - try the magical tracking cookie next.
+                           Unlike request paths, the cookie value names one
+                           exact reverse mapping rather than a prefix. */
+                        cookieval = reverse_magic_cookie_value (cookie);
+                        if (cookieval) {
+                                reverse = reversepath_exact_get
+                                        (cookieval, config->reversepath_list);
+                                safefree (cookieval);
+                        }
+                        if (reverse)
                         {
 
                                 rewrite_url = (char *) safemalloc
