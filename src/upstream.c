@@ -470,6 +470,12 @@ sweep_ranges (struct sweep_ctx *ctx, const struct u128 *starts,
         max.hi = max.lo = ~(uint64_t) 0;
 
         for (i = 0; i < ncand; i++) {
+                /* Candidates with equal ranges are ordered by list index.
+                   The first one is the last-configured rule, so later exact
+                   duplicates can never take ownership. */
+                if (i && u128_eq (starts[i], starts[i - 1])
+                    && u128_eq (ends[i], ends[i - 1]))
+                        continue;
                 while (depth && u128_cmp (stack_end[depth - 1], starts[i]) < 0) {
                         if (sweep_emit (ctx, cur, stack_end[depth - 1],
                                         winner_up[depth - 1]) < 0)
