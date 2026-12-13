@@ -47,15 +47,15 @@
 /*
  * Global Structures
  */
-struct config_s *config;
+__thread struct config_s *config;
 static const char* config_file;
 unsigned int received_sighup = FALSE;   /* boolean */
 
 /*
- * Config lifetime is reference counted so that connection threads can
- * keep pointers into a config that has been replaced by a reload.
- * All ref/unref calls happen on the main thread only, so no locking
- * is needed.
+ * Config is thread-local so each connection thread keeps using the
+ * generation that was current when the connection was accepted.  Its
+ * lifetime is reference counted; all ref/unref calls happen on the main
+ * thread only, so no locking is needed.
  */
 void config_ref (struct config_s *conf)
 {

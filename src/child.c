@@ -70,6 +70,7 @@ static void wakeup_main_loop (void)
 static void* child_thread(void* data)
 {
 	struct child *c = data;
+	config = c->conf;
 	handle_connection (&c->conn, &c->client.addr);
 	c->done = 1;
 	wakeup_main_loop ();
