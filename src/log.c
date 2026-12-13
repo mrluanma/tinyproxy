@@ -194,7 +194,6 @@ unlock_out:
                 *(p+1) = '\0';
 
                 ret = write (log_file_fd, str, strlen (str));
-                fsync (log_file_fd);
 
                 if (ret == -1) {
                         logging_syslog = TRUE;
