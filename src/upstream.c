@@ -335,6 +335,9 @@ mask_from_plen (int plen, uint64_t *mhi, uint64_t *mlo)
         } else if (plen < 64) {
                 *mhi = ~(uint64_t) 0 << (64 - plen);
                 *mlo = 0;
+        } else if (plen == 64) {
+                *mhi = ~(uint64_t) 0;
+                *mlo = 0;
         } else if (plen < 128) {
                 *mhi = ~(uint64_t) 0;
                 *mlo = ~(uint64_t) 0 << (128 - plen);
