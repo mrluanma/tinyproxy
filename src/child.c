@@ -145,7 +145,7 @@ void child_main_loop (void)
                                              "Refusing new connections.");
                         }
                         was_full = 1;
-                        usleep(16);
+                        usleep(16 * 1000);
                         continue;
                 }
 
@@ -226,7 +226,7 @@ oom:
                         close(connfd);
                         log_message (LOG_CRIT,
                                      "Could not allocate memory for child.");
-                        usleep(16); /* prevent 100% CPU usage in OOM situation */
+                        usleep(16 * 1000); /* prevent 100% CPU usage in OOM situation */
                         continue;
                 }
 
