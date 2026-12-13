@@ -35,6 +35,7 @@
 #include "conf.h"
 #include "loop.h"
 #include "sblist.h"
+#include "mypoll.h"
 
 /*
  * Return a human readable error for getaddrinfo() and getnameinfo().
@@ -118,6 +119,54 @@ bind_socket_list (int sockfd, sblist *addresses, int family)
         return -1;
 }
 
+#define MAX_CONNECT_TIME 10
+
+static int connect_with_timeout(int sockfd, const struct sockaddr *addr,
+                                socklen_t addrlen)
+{
+        int flags, ret, err;
+        socklen_t errlen = sizeof(err);
+        pollfd_struct fds[1] = {0};
+        int timeout = min(config->idletimeout, MAX_CONNECT_TIME);
+
+        flags = fcntl(sockfd, F_GETFL, 0);
+        if (flags < 0 || fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0)
+                return -1;
+
+        ret = connect(sockfd, addr, addrlen);
+        if (ret == 0)
+                goto restore;
+
+        if (errno != EINPROGRESS && errno != EINTR)
+                goto restore;
+
+        fds[0].fd = sockfd;
+        fds[0].events |= MYPOLL_WRITE;
+        ret = mypoll(fds, 1, timeout);
+        if (ret <= 0) {
+                errno = ret == 0 ? ETIMEDOUT : errno;
+                ret = -1;
+                goto restore;
+        }
+
+        err = 0;
+        if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0)
+                goto restore;
+        if (err != 0) {
+                errno = err;
+                ret = -1;
+                goto restore;
+        }
+
+        ret = 0;
+
+restore:
+        err = errno;
+        fcntl(sockfd, F_SETFL, flags);
+        errno = err;
+        return ret;
+}
+
 void set_socket_timeout(int fd) {
         struct timeval tv;
         tv.tv_usec = 0;
@@ -185,7 +234,8 @@ int opensock (const char *host, int port, const char *bind_to)
 
                 set_socket_timeout(sockfd);
 
-                if (connect (sockfd, res->ai_addr, res->ai_addrlen) == 0) {
+                if (connect_with_timeout (sockfd, res->ai_addr,
+                                          res->ai_addrlen) == 0) {
                         union sockaddr_union *p = (void*) res->ai_addr, u;
 			int af = res->ai_addr->sa_family;
                         unsigned dport = ntohs(af == AF_INET ? p->v4.sin_port : p->v6.sin6_port);
