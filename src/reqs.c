@@ -985,49 +985,31 @@ static long get_content_length (pseudomap *hashofheaders)
         return content_length;
 }
 
-/* In-place sanitize the Transfer-Encoding value by removing superfluous
-   whitespace.
-   Returns 1 if a valid trailing "chunked" transfer-coding is present.
-   Returns -1 if "chunked" is present but malformed / not final; otherwise 0. */
+/*
+ * tinyproxy does not decode or re-encode transfer codings.  The only coding
+ * it can transparently relay is a message framed solely as chunked.
+ * Returns 1 for a valid chunked coding and -1 for anything else.
+ */
 static int
 check_chunked_and_sanitize_transfer_encoding(pseudomap *hashofheaders) {
-        char *data;
-        int was_comma = 0, ret = 0, c;
-        char *ins, *p, *chunked = 0;
+        char *data, *start, *end;
+
         data = pseudomap_find (hashofheaders, "transfer-encoding");
         if (!data) return 0;
-        ins = p = data;
-        while (*p) {
-                c = *(p++);
-                switch (c) {
-                case ',':
-                        if (was_comma || chunked || ins == data) ret = -1;
-                        if (!was_comma) *(ins++) = c;
-                        was_comma = 1;
-                        break;
-                case '\t': case ' ':
-                        if (was_comma) {
-                                if (was_comma == 1) *(ins++) = ' ';
-                                ++was_comma;
-                        } else was_comma = 0;
-                        break;
-                case 'C': case 'c':
-                        if (!strncasecmp(p, "hunked", 6)) {
-                                if (chunked || !(was_comma || ins == data))
-                                        ret = -1;
-                                chunked = ins;
-                        }
-                        /* fall-through */
-                default:
-                        was_comma = 0;
-                        *(ins++) = c;
-                }
-        }
-        *ins = 0;
-        if (ret == -1) return ret;
-        /* after sanitization, if chunked was found, it needs to be the final coding */
-        if (chunked && (chunked[7] == 0 || chunked[7] == ';')) return 1;
-        return 0;
+
+        start = data;
+        while (*start == ' ' || *start == '\t')
+                start++;
+        end = start + strlen(start);
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+                *--end = '\0';
+
+        if (start != data)
+                memmove(data, start, strlen(start) + 1);
+
+        if (!strcasecmp(data, "chunked"))
+                return 1;
+        return -1;
 }
 
 /*
@@ -2132,6 +2114,15 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                 HC_FAIL();
         }
         got_headers = 1;
+
+        if (check_chunked_and_sanitize_transfer_encoding(hashofheaders) == -1) {
+                update_stats (STAT_BADCONN);
+                indicate_http_error (connptr, 400, "Bad Request",
+                                     "detail",
+                                     "Unsupported or malformed Transfer-Encoding.",
+                                     NULL);
+                HC_FAIL();
+        }
 
         if (config->basicauth_list != NULL) {
                 char *authstring;
