@@ -163,7 +163,7 @@ static int connect_with_timeout(int sockfd, const struct sockaddr *addr,
         ret = 0;
 
 restore:
-        err = errno;
+        err = ret < 0 ? errno : 0;
         fcntl(sockfd, F_SETFL, flags);
         errno = err;
         return ret;
