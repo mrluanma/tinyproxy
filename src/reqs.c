@@ -1628,8 +1628,12 @@ static void relay_connection_buffered (struct conn_s *connptr)
         int server_eof, client_eof;
         int server_finished, client_finished;
 
-        server_read_open = connptr->content_length.server != 0;
-        client_read_open = 1;
+        /* An explicit Content-Length of zero means the response ended with
+           the headers: nothing is left to relay in either direction, and
+           polling only the client would park the connection until the idle
+           timeout while a keep-alive reuse goes unanswered. */
+        server_read_open = client_read_open =
+            connptr->content_length.server != 0;
         server_eof = client_eof = 0;
         server_finished = client_finished = 0;
 
