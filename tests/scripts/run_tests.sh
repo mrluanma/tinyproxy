@@ -191,7 +191,7 @@ wait_for_some_seconds() {
 }
 
 run_basic_webclient_request() {
-	"$WEBCLIENT_BIN" "$1" "$2" > "$WEBCLIENT_LOG" 2>&1
+	"$WEBCLIENT_BIN" "$@" > "$WEBCLIENT_LOG" 2>&1
 	WEBCLIENT_EXIT_CODE=$?
 	if test "$WEBCLIENT_EXIT_CODE" = "0" ; then
 		echo " ok"
@@ -209,7 +209,7 @@ run_failure_webclient_request() {
 	ec=$1
 	expected_error=$(($1 - 399))
 	shift
-	"$WEBCLIENT_BIN" "$1" "$2" "$3" "$4" > "$WEBCLIENT_LOG" 2>&1
+	"$WEBCLIENT_BIN" "$@" > "$WEBCLIENT_LOG" 2>&1
 	WEBCLIENT_EXIT_CODE=$?
 	if test "$WEBCLIENT_EXIT_CODE" = "$expected_error" ; then
 		echo " ok, got expected error code $ec"
@@ -314,6 +314,106 @@ reload_config
 basic_test
 ext_test
 run_proxy_regression_tests
+
+auth_test() {
+printf '\nBasicAuth test-user test-password\n' >> "$TINYPROXY_CONF_FILE"
+reload_config
+wait_for_some_seconds 1
+
+auth_failures_before=$(grep -c 'Failed auth attempt' "$TINYPROXY_LOG_FILE")
+auth_required_before=$(grep -c 'Authentication required' "$TINYPROXY_LOG_FILE")
+
+printf "checking proxy authentication challenge..."
+run_failure_webclient_request 407 "$TINYPROXY_IP:$TINYPROXY_PORT" "http://$WEBSERVER_IP:$WEBSERVER_PORT/"
+test "$?" = "0" || FAILED=$((FAILED + 1))
+
+printf "checking stats authentication challenge..."
+run_failure_webclient_request 401 --header="Host: $TINYPROXY_STATHOST_IP" "$TINYPROXY_IP:$TINYPROXY_PORT" "http://$TINYPROXY_STATHOST_IP/"
+test "$?" = "0" || FAILED=$((FAILED + 1))
+
+printf "checking challenges are logged separately from failures..."
+auth_failures_after=$(grep -c 'Failed auth attempt' "$TINYPROXY_LOG_FILE")
+auth_required_after=$(grep -c 'Authentication required' "$TINYPROXY_LOG_FILE")
+if test "$auth_failures_after" -eq "$auth_failures_before" &&
+   test "$auth_required_after" -eq "$((auth_required_before + 2))"; then
+	echo " ok"
+else
+	echo " ERROR"
+	FAILED=$((FAILED + 1))
+fi
+
+printf "checking invalid proxy credentials..."
+run_failure_webclient_request 407 --header="Proxy-Authorization: Basic dGVzdC11c2VyOndyb25n" "$TINYPROXY_IP:$TINYPROXY_PORT" "http://$WEBSERVER_IP:$WEBSERVER_PORT/"
+test "$?" = "0" || FAILED=$((FAILED + 1))
+
+printf "checking valid proxy credentials..."
+run_basic_webclient_request --header="Proxy-Authorization: Basic dGVzdC11c2VyOnRlc3QtcGFzc3dvcmQ=" "$TINYPROXY_IP:$TINYPROXY_PORT" "http://$WEBSERVER_IP:$WEBSERVER_PORT/"
+test "$?" = "0" || FAILED=$((FAILED + 1))
+
+printf "checking only invalid credentials are logged as a failure..."
+auth_failures_after=$(grep -c 'Failed auth attempt' "$TINYPROXY_LOG_FILE")
+if test "$auth_failures_after" -eq "$((auth_failures_before + 1))"; then
+	echo " ok"
+else
+	echo " ERROR"
+	FAILED=$((FAILED + 1))
+fi
+}
+
+auth_test
+
+# When accept() fails because the process is out of file descriptors,
+# tinyproxy must back off instead of retrying in a busy loop that logs
+# the error thousands of times per second.
+fd_exhaustion_test() {
+FDX_PORT=12322
+FDX_CONF_FILE=$TINYPROXY_CONF_DIR/fd-exhaustion.conf
+FDX_LOG_FILE=$TINYPROXY_LOG_DIR/fd-exhaustion.log
+FDX_PID_FILE=$TINYPROXY_PID_DIR/fd-exhaustion.pid
+
+cat > "$FDX_CONF_FILE" <<EOF
+User $TINYPROXY_USER
+Port $FDX_PORT
+Listen $TINYPROXY_IP
+Timeout 600
+MaxClients 100
+Logfile "$FDX_LOG_FILE"
+PidFile "$FDX_PID_FILE"
+LogLevel Info
+EOF
+
+printf "checking accept() back-off when out of file descriptors..."
+# "ulimit -n" is not POSIX, but the shells we run the tests with support it;
+# skip the check where it does not work.
+# shellcheck disable=SC3045
+if ! (ulimit -n 32) 2>/dev/null; then
+	echo " skipped (ulimit -n not supported)"
+	return 0
+fi
+# low descriptor limit, so idle clients exhaust it long before MaxClients
+# shellcheck disable=SC3045
+(ulimit -n 32 && "$TINYPROXY_BIN" -c "$FDX_CONF_FILE" 2>> "$TINYPROXY_STDERR_LOG")
+sleep 1
+perl -MIO::Socket::INET -e '
+	my @s;
+	for (1..60) {
+		my $c = IO::Socket::INET->new(PeerAddr => $ARGV[0]) or last;
+		push @s, $c;
+	}
+	sleep 2;' "$TINYPROXY_IP:$FDX_PORT"
+kill "$(cat "$FDX_PID_FILE")"
+
+accept_errors=$(grep -c 'Accept returned an error' "$FDX_LOG_FILE")
+# without back-off this is in the thousands within two seconds
+if test "$accept_errors" -ge 1 && test "$accept_errors" -le 10; then
+	echo " ok"
+else
+	echo " ERROR: $accept_errors accept errors logged"
+	FAILED=$((FAILED + 1))
+fi
+}
+
+fd_exhaustion_test
 
 echo "$FAILED errors"
 

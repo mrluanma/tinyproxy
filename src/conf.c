@@ -183,6 +183,7 @@ static HANDLE_FUNC (handle_user);
 static HANDLE_FUNC (handle_viaproxyname);
 static HANDLE_FUNC (handle_disableviaheader);
 static HANDLE_FUNC (handle_xtinyproxy);
+static HANDLE_FUNC (handle_clientusesproxyprotocol);
 
 #ifdef UPSTREAM_SUPPORT
 static HANDLE_FUNC (handle_upstream);
@@ -228,6 +229,7 @@ struct {
         STDCONF (syslog, BOOL, handle_syslog),
         STDCONF (bindsame, BOOL, handle_bindsame),
         STDCONF (disableviaheader, BOOL, handle_disableviaheader),
+        STDCONF (clientusesproxyprotocol, BOOL, handle_clientusesproxyprotocol),
         /* integer arguments */
         STDCONF (port, INT, handle_port),
         STDCONF (maxclients, INT, handle_maxclients),
@@ -726,6 +728,19 @@ static HANDLE_FUNC (handle_disableviaheader)
         return 0;
 }
 
+static HANDLE_FUNC (handle_clientusesproxyprotocol)
+{
+        int r = set_bool_arg (&conf->client_uses_proxyproto, line, &match[2]);
+
+        if (r) {
+                return r;
+        }
+
+        if (conf->client_uses_proxyproto)
+                log_message (LOG_INFO, "Expecting PROXY protocol header.");
+        return 0;
+}
+
 static HANDLE_FUNC (handle_defaulterrorfile)
 {
         return set_string_arg (&conf->errorpage_undef, line, &match[2]);
@@ -1129,6 +1144,8 @@ static HANDLE_FUNC (handle_upstream)
 
         if (match[3].rm_so != -1) {
                 tmp = get_string_arg (line, &match[3]);
+                if (!tmp)
+                        return -1;
                 if(!strcmp(tmp, "none")) {
                         safefree(tmp);
                         if (match[4].rm_so == -1) return -1;
@@ -1139,11 +1156,14 @@ static HANDLE_FUNC (handle_upstream)
                         safefree (domain);
                         goto check_err;
                 }
+                safefree(tmp);
         }
 
         mi = 6;
 
         tmp = get_string_arg (line, &match[mi]);
+        if (!tmp)
+                return -1;
         pt = pt_from_string(tmp);
         safefree(tmp);
         mi += 2;
@@ -1160,8 +1180,11 @@ static HANDLE_FUNC (handle_upstream)
                 ip = get_string_arg (line, &match[mi+4]);
         else
                 ip = get_string_arg (line, &match[mi]);
-        if (!ip)
+        if (!ip) {
+                safefree (user);
+                safefree (pass);
                 return -1;
+        }
         mi += 16;
 
         port = (int) get_long_arg (line, &match[mi]);

@@ -90,6 +90,80 @@
 #define MAX_HEADER_BLOCK_SIZE (128 * 1024)
 
 /*
+ * Read and parse the PROXY protocol v1 line, and update the client address.
+ */
+static int read_proxy_line (struct conn_s *connptr, union sockaddr_union* addr)
+{
+        int result = -1;
+        char *line = NULL;
+        ssize_t len;
+        char *src_addr, *end;
+        sa_family_t af;
+
+        len = readline (connptr->client_fd, &line);
+        if (len <= 0) {
+                log_message (LOG_ERR,
+                             "read_proxy_line: Client (file descriptor: %d) "
+                             "closed socket before read.", connptr->client_fd);
+
+                goto cleanup;
+        }
+
+        /*
+         * The PROXY line looks like that:
+         *   PROXY <proto> <src_addr> <dst_addr> <src_port> <dst_port>\r\n
+         * <proto> can be "TCP4" for IPv4/TCP or "TCP6" for IPv6/TCP
+         * <src_addr> and <dst_addr> are IPv4 or IPv6 addresses
+         * <src_port> and <dst_port> are TCP port numbers*
+         */
+
+        /* Expect "PROXY TCP4 " or "PROXY TCP6 " */
+        if (!(!strncmp (line, "PROXY TCP", 9)
+            && (line[9] == '4' || line[9] == '6')
+            && line[10] == ' ')) {
+                /* Special case for when the protocol is unsupported/unknown */
+                if (!strncmp (line, "PROXY UNKNOWN", 13)) {
+                        /* There is no way to get the real client IP address */
+                        result = 0;
+                        goto cleanup;
+                }
+bad_syntax:
+                log_message (LOG_ERR, "Bad PROXY line: %s", line);
+
+                goto cleanup;
+        }
+
+        af = line[9] == '6' ? AF_INET6 : AF_INET;
+
+        /* Only extract the source address string */
+        src_addr = line + 11;
+        end = strchr (src_addr, ' ');
+        if (end == NULL)
+                goto bad_syntax;
+
+        *end = '\0';
+
+        /* Update "addr" with the given address */
+        memset (addr, 0, sizeof(*addr));
+        addr->v4.sin_family = af;
+        if (inet_pton (af, src_addr, SOCKADDR_UNION_ADDRESS(addr)) != 1) {
+                log_message (LOG_ERR,
+                             "Cannot convert address from PROXY line: %s",
+                             src_addr);
+
+                goto cleanup;
+        }
+
+        result = 0;
+
+cleanup:
+
+        safefree (line);
+
+        return result;
+}
+
+/*
  * Read in the first line from the client (the request line for HTTP
  * connections. The request line is allocated from the heap, but it must
  * be freed in another function.
@@ -218,18 +292,30 @@ static int strip_return_port (char *host)
 static int extract_url (const char *url, int default_port,
                         struct request_s *request)
 {
+        const char *sep;
         char *p;
         int port;
 
-        /* Split the URL on the slash to separate host from path */
-        p = strchr (url, '/');
-        if (p != NULL) {
+        /* The host ends at the first slash, question mark or hash (RFC 3986) */
+        sep = url;
+        while (*sep && *sep != '/' && *sep != '?' && *sep != '#')
+                ++sep;
+        if (*sep != '\0') {
                 int len;
-                len = p - url;
+                len = sep - url;
                 request->host = (char *) safemalloc (len + 1);
                 memcpy (request->host, url, len);
                 request->host[len] = '\0';
-                request->path = safestrdup (p);
+                if (*sep == '/') {
+                        request->path = safestrdup (sep);
+                } else {
+                        /* "http://host?query" still needs a path: "/?query" */
+                        request->path = (char *) safemalloc (strlen (sep) + 2);
+                        if (request->path) {
+                                request->path[0] = '/';
+                                strcpy (request->path + 1, sep);
+                        }
+                }
         } else {
                 request->host = safestrdup (url);
                 request->path = safestrdup ("/");
@@ -345,10 +431,12 @@ static int send_connect_method_response (struct conn_s *connptr)
 static int is_stathost (const char* host)
 {
         const char *p = config->stathost;
-        const char *q = host;
-        if (!p || !q) return 0;
-        while (*p && *(p++) == *(q++));
-        return *p == 0 && (*q == 0 || *q == ':');
+        size_t l;
+        if (!p || !host) return 0;
+        l = strlen (p);
+        /* host names are case-insensitive */
+        return strncasecmp (p, host, l) == 0
+               && (host[l] == 0 || host[l] == ':');
 }
 
 /*
@@ -2033,7 +2121,7 @@ static void handle_connection_failure(struct conn_s *connptr, int got_headers)
         }
 }
 
-static void auth_error(struct conn_s *connptr, int code) {
+static void auth_error(struct conn_s *connptr, int code, int auth_provided) {
         const char *tit = code == 401 ? "Unauthorized" : "Proxy Authentication Required";
         const char *msg = code == 401 ?
         "The administrator of this proxy has not configured it to service requests from you." :
@@ -2041,7 +2129,9 @@ static void auth_error(struct conn_s *connptr, int code) {
 
         update_stats (STAT_DENIED);
         log_message (LOG_INFO,
-                     "Failed auth attempt (file descriptor: %d), ip %s",
+                     auth_provided ?
+                     "Failed auth attempt (file descriptor: %d), ip %s" :
+                     "Authentication required (file descriptor: %d), ip %s",
                      connptr->client_fd,
                      connptr->client_ip_addr);
         indicate_http_error (connptr, code, tit, "detail", msg, NULL);
@@ -2067,6 +2157,13 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
         char sock_ipaddr[IP_LENGTH];
         char peer_ipaddr[IP_LENGTH];
 
+        set_socket_timeout(fd);
+
+        if (config->client_uses_proxyproto && read_proxy_line (connptr, addr)) {
+                close (fd);
+                return;
+        }
+
         getpeer_information (addr, peer_ipaddr, sizeof(peer_ipaddr));
 
         if (config->bindsame)
@@ -2082,8 +2179,6 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                 close (fd);
                 return;
         }
-
-        set_socket_timeout(fd);
 
         if (connection_loops (addr))  {
                 log_message (LOG_CONN,
@@ -2165,7 +2260,7 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                 }
 
                 if (!authstring) {
-                        auth_error(connptr, stathost_connect ? 401 : 407);
+                        auth_error(connptr, stathost_connect ? 401 : 407, 0);
                         HC_FAIL();
                 }
                 if ( /* currently only "basic" auth supported,
@@ -2174,7 +2269,7 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                         basicauth_check (config->basicauth_list, authstring + 6) == 1)
                                 failure = 0;
                 if(failure) {
-                        auth_error(connptr, stathost_connect ? 401 : 407);
+                        auth_error(connptr, stathost_connect ? 401 : 407, 1);
                         HC_FAIL();
                 }
                 pseudomap_remove (hashofheaders, "proxy-authorization");
